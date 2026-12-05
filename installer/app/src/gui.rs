@@ -1,4 +1,4 @@
-//! The installer window (plain Win32): three folder rows, a log and the four buttons. Each action
+//! The installer window (plain Win32): three folder rows, a log and the five buttons. Each action
 //! runs on a worker thread that posts its log lines and result back to the window.
 use crate::R;
 use std::ptr::null_mut;
@@ -12,6 +12,7 @@ const ID_UNINSTALL: usize = 10;
 const ID_UPDATE: usize = 11;
 const ID_REPAIR: usize = 12;
 const ID_INSTALL: usize = 13;
+const ID_IMMERSIVE: usize = 14;
 const ID_BROWSE: usize = 20; // + row
 const WM_LOG: u32 = WM_APP + 1;
 const WM_DONE: u32 = WM_APP + 2;
@@ -23,7 +24,7 @@ struct Ui {
     status: HWND,
     boxes: [HWND; 3],
     log: HWND,
-    buttons: [HWND; 4],
+    buttons: [HWND; 5],
 }
 
 static mut UI: Option<Ui> = None;
@@ -160,6 +161,12 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                         "Horizon VR is updated. Start SteamVR, then open \"Horizon VR\" on your desktop.",
                         "Update",
                     ),
+                    ID_IMMERSIVE => act(
+                        hwnd,
+                        |a, _, _, s| crate::set_immersive(a, true, s),
+                        "ImmersiveMC is on for Horizon VR (turn it off in VR Settings).",
+                        "Install ImmersiveMC",
+                    ),
                     ID_UNINSTALL => {
                         let dest = text_of(ui().boxes[0]);
                         let q = format!("Uninstall Horizon VR from {dest}? Your worlds and settings are kept.");
@@ -282,15 +289,16 @@ pub fn run(install_dir: String) {
             150,
             0,
         );
-        let button = |text, x, id, def: bool| {
+        let button = |text, x, w, id, def: bool| {
             let s = WS_TABSTOP | if def { BS_DEFPUSHBUTTON as u32 } else { 0 };
-            child(hwnd, "BUTTON", text, s, 0, x, y + 160, 100, 30, id)
+            child(hwnd, "BUTTON", text, s, 0, x, y + 160, w, 30, id)
         };
         let buttons = [
-            button("Uninstall", 12, ID_UNINSTALL, false),
-            button("Update", 232, ID_UPDATE, false),
-            button("Repair", 340, ID_REPAIR, false),
-            button("Install", 448, ID_INSTALL, true),
+            button("Uninstall", 12, 88, ID_UNINSTALL, false),
+            button("Update", 232, 100, ID_UPDATE, false),
+            button("Repair", 340, 100, ID_REPAIR, false),
+            button("Install", 448, 100, ID_INSTALL, true),
+            button("Install ImmersiveMC", 106, 120, ID_IMMERSIVE, false),
         ];
         *std::ptr::addr_of_mut!(UI) = Some(Ui { status, boxes, log, buttons });
         ShowWindow(hwnd, SW_SHOW);

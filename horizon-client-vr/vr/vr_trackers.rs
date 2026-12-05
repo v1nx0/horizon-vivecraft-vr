@@ -165,6 +165,8 @@ pub(super) struct SwimTracker {
 pub(super) struct EatingTracker {
     pub eating: [bool; 2],
     eat_start: Option<Instant>,
+    /// Visor's `refusedItems`: the item a hand failed to start using, until it leaves the mouth.
+    refused: [Option<String>; 2],
 }
 
 #[derive(Default)]
@@ -247,6 +249,14 @@ impl Default for SwingTracker {
         }
     }
 }
+
+#[derive(Default)]
+struct Dismount {
+    premount: Option<[f32; 2]>,
+    delay: u8,
+    sneak_ticks: u8,
+}
+static DISMOUNT: std::sync::Mutex<Dismount> = std::sync::Mutex::new(Dismount { premount: None, delay: 0, sneak_ticks: 0 });
 
 /// `SwingTracker.SPEED_THRESH`: 2.5 m/s at 0.3 m along the hand is an intended smack.
 const SPEED_THRESH: f32 = 2.5;
@@ -350,6 +360,7 @@ impl Game<'_> {
         };
         // The radial menu is a button, not roomscale: seated players have it too.
         self.vr_radial_tick();
+        self.vr_hotbar_tick();
         // Seated mode has no roomscale tracker input.  Clear the states that a previous
         // standing tick could have left behind before returning.
         if super::vr_settings::vr_settings().seated {
@@ -368,6 +379,7 @@ impl Game<'_> {
         }
         self.vr_run_tracker();
         self.vr_crawl_tracker();
+        self.vr_immersive_tick(data)?;
         self.vr_camera_tick(data);
         // `TelescopeTracker`: the hand holding a spyglass (the main hand first) shows its zoom.
         horizon_vr::set_telescope(
@@ -390,6 +402,7 @@ impl Game<'_> {
         }
         self.vr_jump_tracker();
         self.vr_sneak_tracker();
+        self.vr_dismount_tracker();
         self.vr_climb_tracker(data)?;
         self.vr_bow_tracker(data)?;
         self.vr_eating_tracker(data)?;
@@ -435,15 +448,23 @@ impl Game<'_> {
             t.jump.c1_latched = false;
             return;
         }
-        if t.hmd_pivot_history.net_movement(0.25).y > 0.1
-            && t.hmd_pivot_history.latest().y - PLAYER_HEIGHT > JUMP_THRESHOLD
-        {
+        let vs = super::vr_settings::vr_settings();
+        let head = t.hmd_pivot_history.latest().y;
+        // Visor's TaskRoomJump: head height over full height past the jump threshold.
+        let high = if vs.visor {
+            head / super::vr_height::full_height() >= vs.room_jump_threshold
+        } else {
+            head - PLAYER_HEIGHT > JUMP_THRESHOLD
+        };
+        let rise = t.hmd_pivot_history.net_movement(0.25).y;
+        if (if vs.visor { rise >= 0.1 } else { rise > 0.1 }) && high {
             t.jump_request = true;
         }
     }
 
     /// `SneakTracker.activeProcess`: the head low enough below standing height sneaks.
     fn vr_sneak_tracker(&mut self) {
+        let crawling = self.player.as_ref().is_some_and(|p| p.vr_crawl);
         let on_ladder = self.player.as_ref().is_some_and(|p| p.on_climbable);
         let active = self.screen != Screen::Dead
             && super::vr_settings::vr_settings().sneak
@@ -464,8 +485,42 @@ impl Game<'_> {
         if t.sneak.sneak_counter > 0 {
             t.sneak.sneak_counter -= 1;
         }
-        t.sneak.sneak_override =
-            PLAYER_HEIGHT - t.hmd_pivot_history.latest().y > SNEAK_THRESHOLD;
+        let vs = super::vr_settings::vr_settings();
+        let head = t.hmd_pivot_history.latest().y;
+        // Visor's TaskRoomSneak: not while crawling, head height over full height at most the
+        // sneak threshold.
+        t.sneak.sneak_override = if vs.visor {
+            !crawling && head / super::vr_height::full_height() <= vs.room_sneak_threshold
+        } else {
+            PLAYER_HEIGHT - head > SNEAK_THRESHOLD
+        };
+    }
+
+    /// Visor's `TaskVehicle.handleAutoDismount`: standing up and stepping 1 m away from where
+    /// the head was on mounting holds sneak for 5 ticks.
+    fn vr_dismount_tracker(&mut self) {
+        let vs = super::vr_settings::vr_settings();
+        let head = vr_player().as_ref().map(|v| v.trackers.hmd_pivot_history.latest());
+        let mut d = DISMOUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(head), true) = (head, self.riding.is_some()) else {
+            *d = Dismount::default();
+            return;
+        };
+        if d.premount.is_none() {
+            d.delay = 5; // onStartRiding
+            d.premount = Some([head.x, head.z]);
+        }
+        let premount = d.premount.unwrap_or([head.x, head.z]);
+        d.delay = d.delay.saturating_sub(1);
+        d.sneak_ticks = d.sneak_ticks.saturating_sub(1);
+        // canAutoDismount: no move input, past the delay.
+        let still = horizon_vr::pad().is_none_or(|p| p.left == [0.0, 0.0]);
+        if vs.visor && vs.room_dismount_vehicle && still && d.delay == 0 {
+            let (dx, dz) = (head.x - premount[0], head.z - premount[1]);
+            if (dx * dx + dz * dz).sqrt() > 1.0 {
+                d.sneak_ticks = 5;
+            }
+        }
     }
 
     /// Movement keys from the trackers for this tick: `(jump, sneak)`.
@@ -475,7 +530,8 @@ impl Game<'_> {
             return (false, false);
         };
         let jump = std::mem::take(&mut vr.trackers.jump_request);
-        (jump, vr.trackers.sneak.sneak_override)
+        let dismount = DISMOUNT.lock().unwrap_or_else(|e| e.into_inner()).sneak_ticks > 0;
+        (jump, vr.trackers.sneak.sneak_override || dismount)
     }
 
     /// `SwingTracker.activeProcess`.
@@ -491,12 +547,13 @@ impl Game<'_> {
                 swing.disable_swing -= 1;
                 false
             } else {
-                // `WeaponCollision.AUTO`: off in creative.
+                // `WeaponCollision.AUTO`: off in creative; Visor's TaskSwing: `swing.in_creative`.
+                let vs = super::vr_settings::vr_settings();
                 !jumping
-                    && super::vr_settings::vr_settings().weapon_collision
+                    && vs.weapon_collision
                     && self.screen == Screen::Playing
                     && self.sleeping.is_none()
-                    && !self.creative
+                    && (!self.creative || (vs.visor && vs.swing_in_creative))
                     && self.player.as_ref().is_some_and(|p| !p.spectator)
             }
         };
@@ -532,7 +589,12 @@ impl Game<'_> {
                 self.vr_stop_mining();
             }
         }
-        let threshold = SPEED_THRESH * if self.creative { 1.5 } else { 1.0 };
+        let vs = super::vr_settings::vr_settings();
+        let threshold = if vs.visor {
+            vs.swing_speed_threshold.max(0.5) // TaskSwing.effectiveSpeedThreshold
+        } else {
+            SPEED_THRESH * if self.creative { 1.5 } else { 1.0 }
+        };
         let shift = self.player.as_ref().is_some_and(|p| p.shift_key_down);
         for i in 0..2 {
             let c = i;
@@ -779,7 +841,7 @@ impl Game<'_> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         self.res.facts().get(state).name.to_string()
     }
-    fn vr_block_property(&self, pos: [i32; 3], key: &str) -> Option<String> {
+    pub(super) fn vr_block_property(&self, pos: [i32; 3], key: &str) -> Option<String> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         self.pack
             .assets
@@ -1152,13 +1214,15 @@ pub(super) fn vr_taken_triggers() -> [bool; 2] {
             || t.interact.active[0].is_some()
             || super::vr_camera::vr_camera_touched()
             || super::vr_radial::vr_radial_showing();
-        let off = t.interact.active[1].is_some();
+        let im = v.immersive.touch;
+        let main = main || im[0];
+        let off = t.interact.active[1].is_some() || im[1];
         [off, main]
     })
 }
 
 impl Game<'_> {
-    fn vr_hand_stack(&self, c: usize) -> Option<horizon_client::items::ItemStack> {
+    pub(super) fn vr_hand_stack(&self, c: usize) -> Option<horizon_client::items::ItemStack> {
         if c == 0 {
             self.held().cloned()
         } else {
@@ -1170,15 +1234,52 @@ impl Game<'_> {
             .map_or_else(Default::default, |s| self.item_use_animation(&s))
     }
 
+    /// Visor's `TaskRoomConsume.onRun` for a hand at the mouth: start using unless this item
+    /// was refused, and bite haptics by the use ticks left.
+    fn vr_visor_consume(&mut self, c: usize, anim: horizon_core::use_animation::UseAnimation) -> horizon_client::Result<()> {
+        use horizon_core::use_animation::UseAnimation;
+        let delay = match anim {
+            UseAnimation::Eat | UseAnimation::Drink => 2,
+            UseAnimation::TootHorn => 1,
+            _ => return Ok(()),
+        };
+        let item = self.vr_hand_stack(c).map(|s| s.item.to_string());
+        let refused = vr_player().as_ref().is_some_and(|v| v.trackers.eating.refused[c] == item);
+        if self.using.is_none() && !refused {
+            self.vr_use_in_air()?;
+            if self.using.is_none()
+                && let Some(vr) = vr_player().as_mut()
+            {
+                vr.trackers.eating.refused[c] = item.clone();
+            }
+        }
+        let hand = if c == 0 { super::Hand::Main } else { super::Hand::Off };
+        let consuming = self.used_hand() == Some(hand);
+        if let Some(vr) = vr_player().as_mut() {
+            vr.trackers.eating.eating[c] = consuming;
+        }
+        if consuming
+            && let (Some((_, used)), Some(stack)) = (self.using, self.vr_hand_stack(c))
+        {
+            let left = (self.use_duration(&stack) - used as i32).max(0);
+            if left > 0 && left % 5 <= delay {
+                horizon_vr::haptic(c, 7000); // HapticFeedback.CONSUME_BITE
+            }
+        }
+        Ok(())
+    }
+
     /// `EatingTracker.activeProcess`: food or a drink at the mouth is eaten.
     fn vr_eating_tracker(&mut self, data: VrData) -> horizon_client::Result<()> {
         use horizon_core::use_animation::UseAnimation;
         let bow = vr_player().as_ref().is_some_and(|v| v.trackers.bow.active);
         let edible = |a: UseAnimation| matches!(a, UseAnimation::Eat | UseAnimation::Drink | UseAnimation::TootHorn);
         let anims = [self.vr_use_animation(0), self.vr_use_animation(1)];
+        let vs = super::vr_settings::vr_settings();
+        // Visor's TaskRoomConsume: its own switch, no bow check, not for spectators.
         let active = self.screen == Screen::Playing
             && self.sleeping.is_none()
-            && !bow
+            && (if vs.visor { vs.room_consume && !self.spectator() } else { !bow })
             && (edible(anims[0]) || edible(anims[1]));
         if !active {
             if let Some(vr) = vr_player().as_mut() {
@@ -1198,13 +1299,19 @@ impl Game<'_> {
                     return Ok(());
                 };
                 let dir = data.poses.aim[c].map_or(Vec3::NEG_Z, |p| p.direction());
-                vr.trackers.controller_history[c].average_position(0.333) + dir * 0.2
+                let window = if vs.visor { 0.31 } else { 0.333 };
+                vr.trackers.controller_history[c].average_position(window) + dir * 0.2
             };
             let near = mouth.distance(food) < 0.25;
             if !near {
                 if let Some(vr) = vr_player().as_mut() {
                     vr.trackers.eating.eating[c] = false;
+                    vr.trackers.eating.refused[c] = None;
                 }
+                continue;
+            }
+            if vs.visor {
+                self.vr_visor_consume(c, anims[c])?;
                 continue;
             }
             // That's how liquid works: a drink is tipped.
@@ -1225,7 +1332,7 @@ impl Game<'_> {
             let eating = vr_player().as_ref().is_some_and(|v| v.trackers.eating.eating[c]);
             if !eating {
                 let was = self.using.is_some();
-                self.use_with_hand()?;
+                self.vr_use_in_air()?;
                 if !was && self.using.is_some() {
                     if let Some(vr) = vr_player().as_mut() {
                         vr.trackers.eating.eating[c] = true;
@@ -1355,7 +1462,7 @@ impl Game<'_> {
         let drawing = vr_player().as_ref().is_some_and(|v| v.trackers.bow.drawing);
         self.vr_net_bow(if drawing { draw_percent.max(0.01) } else { 0.0 }, arrow_hand);
         if start {
-            self.use_with_hand()?;
+            self.vr_use_in_air()?;
         }
         if let Some((s, _)) = self.using
             && s == slot
@@ -1509,6 +1616,10 @@ impl Game<'_> {
 
 /// `BlockInteractionModule.rightClickable`: blocks with their own use (`useWithoutItem`).
 fn vr_right_clickable(name: &str) -> bool {
+    // ImmersiveMC's containers open with a hand themselves (`vr_immersive`).
+    if super::vr_immersive::vr_immersive_takes(name) {
+        return false;
+    }
     let n = name.trim_start_matches("minecraft:");
     n.ends_with("_door")
         || n.ends_with("_trapdoor")

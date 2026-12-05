@@ -10,6 +10,10 @@ use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use wgpu::hal::api::Vulkan;
 
+pub mod menu_scene;
+pub mod menu_sky;
+pub mod overlay_drag;
+
 /// Whether the player asked for VR (`HORIZON_VR=1`).
 pub fn requested() -> bool {
     std::env::var_os("HORIZON_VR").is_some_and(|v| v != "0" && v != "sim")
@@ -75,6 +79,8 @@ struct Running {
     instance: xr::Instance,
     active: bool,
     screen: Option<Screen>,
+    /// Visor's hotbar wheels' swapchains (main, offhand).
+    wheel_chains: [Option<Screen>; 2],
     /// The last frame's picture, copied in the renderer's encoder; handed to the headset at the
     /// next frame, once that encoder is surely submitted.
     held: Option<wgpu::Texture>,
@@ -103,6 +109,8 @@ struct Running {
     /// The desktop window's size, for the third-person mirror's camera picture.
     mirror_size: [u32; 2],
     mixed: Option<Mixed>,
+    /// Visor's mixed reality mirror (`VRShaderMixedReality`), in Visor Mode.
+    visor_mix: Option<VisorMix>,
     /// The first-person mirror's picture, drawn in the window's format (`mirror_format`).
     eye_mirror: Option<Mixed>,
     /// Lays [`overlay_eyes`]'s pictures over each eye (premultiplied, multiply).
@@ -114,6 +122,12 @@ struct Running {
     camera: Option<(Eye, Pose)>,
     camera_held: Option<wgpu::Texture>,
     camera_chain: Option<Screen>,
+    /// Visor's third-person camera overlay's swapchain ([`set_camera_icon`]).
+    icon_chain: Option<Screen>,
+    /// Visor's keyboard overlay's swapchain ([`keyboard_canvas`]).
+    keyboard_chain: Option<Screen>,
+    /// Visor's main menu scene's renderer and sky, while it shows ([`set_menu_scene`]).
+    menu: Option<(menu_scene::Renderer, menu_sky::MenuSky)>,
     photo: Option<Photo>,
     hand_draw: Option<HandDraw>,
 }
@@ -414,6 +428,7 @@ fn begin_session(start: Start, device: &wgpu::Device) -> Result<Running, String>
         screen: None,
         held: None,
         eye_chains: [None, None],
+        wheel_chains: [None, None],
         eye_held: [None, None],
         tint: None,
         eye_ready: [false, false],
@@ -433,6 +448,7 @@ fn begin_session(start: Start, device: &wgpu::Device) -> Result<Running, String>
         lens_held: None,
         mirror_size: [0, 0],
         mixed: None,
+        visor_mix: None,
         eye_mirror: None,
         eye_overlay: None,
         overlay_depth: None,
@@ -440,6 +456,9 @@ fn begin_session(start: Start, device: &wgpu::Device) -> Result<Running, String>
         camera: None,
         camera_held: None,
         camera_chain: None,
+        icon_chain: None,
+        keyboard_chain: None,
+        menu: None,
         photo: None,
         hand_draw: None,
     })
@@ -465,13 +484,38 @@ pub fn mirror(
         run.mirror_size = [frame.width(), frame.height()];
         run.mirror_format = Some(frame.format());
         if mirror_mixed() {
+            let visor = visor_mixed();
+            let out = if visor.is_some() {
+                run.visor_mix.as_ref().and_then(|m| m.out.as_ref())
+            } else {
+                run.mixed.as_ref().and_then(|m| m.out.as_ref())
+            };
             if run.camera.is_some()
-                && let Some(out) = run.mixed.as_ref().and_then(|m| m.out.as_ref())
+                && let Some(out) = out
                 && out.size() == frame.size()
                 && out.format() == frame.format()
                 && frame.usage().contains(wgpu::TextureUsages::COPY_DST)
             {
                 encoder.copy_texture_to_texture(out.as_image_copy(), frame.as_image_copy(), frame.size());
+                // `MirrorHelper.blit` of the first person (or the mirror eye) into the grid's
+                // bottom right quarter.
+                if visor.is_some_and(|v| v.grid)
+                    && let Some(eye) = run.eye_mirror.as_ref().and_then(|m| m.out.as_ref())
+                    && eye.format() == frame.format()
+                {
+                    let (w, h) = (frame.width(), frame.height());
+                    let (x, y) = (w / 2, h / 2);
+                    let extent = wgpu::Extent3d {
+                        width: eye.width().min(w - x),
+                        height: eye.height().min(h - y),
+                        depth_or_array_layers: 1,
+                    };
+                    encoder.copy_texture_to_texture(
+                        eye.as_image_copy(),
+                        wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..frame.as_image_copy() },
+                        extent,
+                    );
+                }
             }
             return;
         }
@@ -825,6 +869,283 @@ const CAMERA_SCREEN: f32 = 0.2;
 static CAMERA_POSE: Mutex<Option<([f64; 3], glam::Quat)>> = Mutex::new(None);
 static PHOTO_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
+/// Visor's third-person camera (`LocalPlayerPose.thirdPersonCamera`): fixed in the room, used
+/// when no handheld camera is out.
+static ROOM_CAMERA: Mutex<Option<(glam::Vec3, glam::Quat)>> = Mutex::new(None);
+
+pub fn set_room_camera(pose: Option<(glam::Vec3, glam::Quat)>) {
+    *ROOM_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = pose;
+}
+
+/// Visor's `VROverlayThirdPersonCamera`: its `camera.png` at a pose in the room (its +Z faces
+/// the viewer), `size` meters square, while the third-person camera draws.
+static CAMERA_ICON: Mutex<Option<(glam::Vec3, glam::Quat, f32)>> = Mutex::new(None);
+
+pub fn set_camera_icon(icon: Option<(glam::Vec3, glam::Quat, f32)>) {
+    *CAMERA_ICON.lock().unwrap_or_else(|e| e.into_inner()) = icon;
+}
+
+/// Visor's `VROverlayKeyboard`: its picture (a window-sized canvas the game draws the
+/// keyboard into, and the keyboard's pixel rect in it), its pose in the room, and a drag or
+/// resize in progress.
+struct Keyboard {
+    canvas: Option<(wgpu::Texture, [u32; 4])>,
+    pose: Option<overlay_drag::OverlayPose>,
+    drag: Option<(usize, overlay_drag::Drag)>,
+    resize: Option<(usize, overlay_drag::Resize)>,
+    triggers: [bool; 2],
+    /// The overlay's scale, kept while hidden (Visor re-aims it at its resized scale).
+    scale: f32,
+}
+
+static KEYBOARD: Mutex<Keyboard> = Mutex::new(Keyboard {
+    canvas: None,
+    pose: None,
+    drag: None,
+    resize: None,
+    triggers: [false; 2],
+    scale: KEYBOARD_SCALE,
+});
+
+/// `VROverlayKeyboard`'s scale and `posOffset` from the head.
+const KEYBOARD_SCALE: f32 = 0.5;
+const KEYBOARD_OFFSET: glam::Vec3 = glam::Vec3::new(0.0, -0.5, -0.6);
+
+/// `VROverlayKeyboard.orient`/`resetPose`: `KEYBOARD_OFFSET` from the head, turned to face it
+/// (`PoseAnchor.anchorRotationAim`).
+fn keyboard_pose(hmd: Pose, scale: f32) -> overlay_drag::OverlayPose {
+    let pos = hmd.translation() + hmd.rotation() * KEYBOARD_OFFSET;
+    let to = pos - hmd.translation();
+    let pitch = (to.y / to.length()).clamp(-1.0, 1.0).asin();
+    let yaw = std::f32::consts::PI + to.x.atan2(to.z);
+    let rot = glam::Quat::from_rotation_y(yaw) * glam::Quat::from_rotation_x(pitch);
+    overlay_drag::OverlayPose { pos, rot, scale }
+}
+
+/// The keyboard is drawn this frame: the canvas (window-sized, `format`) to draw it into, its
+/// pixel rect there. Placed in front of the head as it shows. None while VR is not in 3D.
+pub fn keyboard_canvas(
+    device: &wgpu::Device,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    rect: [u32; 4],
+) -> Option<wgpu::Texture> {
+    let hmd = poses()?.hmd;
+    if screen_mode() || rect[2] == 0 || rect[3] == 0 {
+        return None;
+    }
+    let mut kb = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    if kb.pose.is_none() {
+        kb.pose = Some(keyboard_pose(hmd, kb.scale));
+    }
+    let reuse = kb.canvas.as_ref().is_some_and(|(t, _)| [t.width(), t.height()] == size && t.format() == format);
+    if !reuse {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Horizon VR keyboard"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        kb.canvas = Some((texture, rect));
+    }
+    let (texture, at) = kb.canvas.as_mut().expect("made above");
+    *at = [rect[0], rect[1], rect[2].min(size[0] - rect[0].min(size[0])), rect[3].min(size[1] - rect[1].min(size[1]))];
+    Some(texture.clone())
+}
+
+/// The keyboard is not drawn this frame: it is hidden, and shows afresh in front of the head.
+pub fn set_keyboard_canvas(none: Option<std::convert::Infallible>) {
+    let _ = none;
+    let mut kb = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let scale = kb.scale;
+    *kb = Keyboard { canvas: None, pose: None, drag: None, resize: None, triggers: [false; 2], scale };
+}
+
+/// The keyboard's quad as `VRCursorHandlerImpl` finds a hand's cursor on it: raw 480x270
+/// screen pixels, if the hand faces it within 5 m.
+fn keyboard_hit(kb: &Keyboard, hand: usize) -> Option<glam::Vec2> {
+    let (pose, (_, rect)) = (kb.pose?, kb.canvas.as_ref()?);
+    let aim = poses()?.aim[hand]?;
+    let aspect = rect[3] as f32 / rect[2].max(1) as f32;
+    if !overlay_drag::is_facing_overlay(pose, aspect, aim.translation(), aim.direction()) {
+        return None;
+    }
+    let (x, y, _) = overlay_drag::cursor_hit(pose, aspect, overlay_drag::KEYBOARD_SIZE, aim.translation(), aim.direction())?;
+    Some(glam::Vec2::new(x, y))
+}
+
+/// Where each hand (main, offhand) points on the keyboard's quad, 0..1 across and down.
+pub fn keyboard_pointers() -> [Option<[f32; 2]>; 2] {
+    let kb = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    [0, 1].map(|hand| {
+        let at = keyboard_hit(&kb, hand)? / glam::Vec2::from_array(overlay_drag::KEYBOARD_SIZE);
+        ((0.0..=1.0).contains(&at.x) && (0.0..=1.0).contains(&at.y)).then_some(at.to_array())
+    })
+}
+
+/// `VROverlayScreen`'s drag and resize handles, from each hand's trigger this frame: a press on
+/// the drag handle carries the keyboard with that hand, on the resize handle scales it by the
+/// hands' spread, until let go (`onStoppedDragging` keeps it there in the room). Returns which
+/// hands' triggers the handles took.
+pub fn keyboard_handles(triggers: [bool; 2]) -> [bool; 2] {
+    let Some(poses) = poses() else {
+        return [false; 2];
+    };
+    let mut kb = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let was = std::mem::replace(&mut kb.triggers, triggers);
+    let Some(pose) = kb.pose else {
+        return [false; 2];
+    };
+    let grips = poses.grip.map(|g| g.map(|g| g.translation()));
+    let mut taken = [false; 2];
+    for hand in 0..2 {
+        if !triggers[hand] || was[hand] || kb.drag.is_some() || kb.resize.is_some() {
+            continue;
+        }
+        let Some(raw) = keyboard_hit(&kb, hand) else {
+            continue;
+        };
+        let px = overlay_drag::KEYBOARD_SIZE;
+        match overlay_drag::pressed_handle(raw, px, overlay_drag::KEYBOARD_BOUNDS) {
+            Some(overlay_drag::Handle::Resize) => {
+                if let [Some(a), Some(b)] = grips {
+                    kb.resize = Some((hand, overlay_drag::Resize::new(pose, a, b)));
+                    taken[hand] = true;
+                }
+            }
+            Some(overlay_drag::Handle::Drag) => {
+                if let Some(aim) = poses.aim[hand] {
+                    kb.drag = Some((hand, overlay_drag::Drag::new(pose, aim.translation(), aim.rotation())));
+                    taken[hand] = true;
+                }
+            }
+            None => {}
+        }
+    }
+    if let Some((hand, drag)) = &kb.drag {
+        let hand = *hand;
+        taken[hand] = true;
+        match poses.aim[hand].filter(|_| triggers[hand]) {
+            Some(aim) => kb.pose = Some(drag.update(aim.translation(), aim.rotation())),
+            None => kb.drag = None,
+        }
+    }
+    // The click that began it ends it (`stopResizing` on its release).
+    if let Some((hand, resize)) = &kb.resize {
+        let hand = *hand;
+        taken[hand] = true;
+        match grips {
+            [Some(a), Some(b)] if triggers[hand] => {
+                let pose = resize.update(a, b);
+                kb.scale = pose.scale;
+                kb.pose = Some(pose);
+            }
+            _ => kb.resize = None,
+        }
+    }
+    taken
+}
+
+/// Whether the keyboard's handles show (`drawDragHandle`: being dragged or resized, or a hand
+/// pointing at it), and which is in use.
+pub fn keyboard_handles_shown() -> Option<Option<overlay_drag::Handle>> {
+    let kb = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    if kb.resize.is_some() {
+        return Some(Some(overlay_drag::Handle::Resize));
+    }
+    if kb.drag.is_some() {
+        return Some(Some(overlay_drag::Handle::Drag));
+    }
+    let [x, y, w, h] = overlay_drag::KEYBOARD_BOUNDS;
+    let px = overlay_drag::KEYBOARD_SIZE;
+    (0..2)
+        .filter_map(|hand| keyboard_hit(&kb, hand))
+        .any(|raw| {
+            (raw.x >= x && raw.x <= x + w && raw.y >= y && raw.y <= y + h)
+                || overlay_drag::pressed_handle(raw, px, overlay_drag::KEYBOARD_BOUNDS).is_some()
+        })
+        .then_some(None)
+}
+
+/// Visor's main menu scene shows in the eyes (Visor Mode, no world loaded).
+static MENU_SCENE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_menu_scene(on: bool) {
+    MENU_SCENE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VRMenuSky`'s inputs this frame: each hand's ray unless it points at the menu panel (Visor
+/// hands focused on a GUI do not paint), its trigger (`ActionLeftMouse`), the clocks.
+fn menu_sky_input(now: u64) -> menu_sky::SkyInput {
+    let poses = poses();
+    let pad = pad();
+    let on_gui = [gui_pointer().is_some(), gui_offhand_pointer().is_some()];
+    let aim = |hand: usize| poses.and_then(|p| p.aim[hand]).filter(|_| !on_gui[hand]);
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    menu_sky::SkyInput {
+        now_ms: now,
+        // shortcut: UTC, not the local time of day (no time zone here), until the game passes its offset.
+        local_seconds: ((unix_ms / 1000).rem_euclid(86_400)) as u32,
+        unix_ms,
+        hands: [0, 1].map(|h| aim(h).map(|a| (a.translation(), a.direction()))),
+        triggers: [pad.is_some_and(|p| p.triggers[1] > 0.5), pad.is_some_and(|p| p.triggers[0] > 0.5)],
+        hand_up: [0, 1].map(|h| aim(h).map_or(glam::Vec3::Y, |a| a.rotation() * glam::Vec3::Y)),
+        hand_scale: 1.0,
+        canvas_active: true,
+    }
+}
+
+/// `Util.getMillis`: a steady clock.
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// A PNG as straight RGBA8, and its size.
+fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, [u32; 2])> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut out = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut out).ok()?;
+    out.truncate(info.buffer_size());
+    match info.color_type {
+        png::ColorType::Rgba => Some((out, [info.width, info.height])),
+        png::ColorType::Rgb => Some((out.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(), [info.width, info.height])),
+        _ => None,
+    }
+}
+
+/// `camera.png` (VisorModStudio/Visor, MPL-2.0) as premultiplied RGBA, and its size.
+fn camera_icon_rgba() -> Option<&'static (Vec<u8>, [u32; 2])> {
+    static ICON: std::sync::OnceLock<Option<(Vec<u8>, [u32; 2])>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(&include_bytes!("visor_camera.png")[..]));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().ok()?;
+        let mut bytes = vec![0; reader.output_buffer_size()?];
+        let info = reader.next_frame(&mut bytes).ok()?;
+        if info.color_type != png::ColorType::Rgba {
+            return None;
+        }
+        bytes.truncate(info.buffer_size());
+        for px in bytes.chunks_exact_mut(4) {
+            let a = u16::from(px[3]);
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+        Some((bytes, [info.width, info.height]))
+    })
+    .as_ref()
+}
+
 pub fn set_camera(pose: Option<([f64; 3], glam::Quat)>) {
     *CAMERA_POSE.lock().unwrap_or_else(|e| e.into_inner()) = pose;
 }
@@ -846,15 +1167,18 @@ pub fn camera() -> Option<Eye> {
 
 /// The camera's world pose in `room` (`Room::to_world`'s inverse) and its view.
 fn camera_view(room: Room, size: [u32; 2]) -> Option<(Eye, Pose)> {
-    let (pos, rot) = (*CAMERA_POSE.lock().unwrap_or_else(|e| e.into_inner()))?;
-    let inv = room.turn().inverse();
-    let d = glam::Vec3::new(
-        (pos[0] - room.origin[0]) as f32,
-        (pos[1] - room.origin[1]) as f32,
-        (pos[2] - room.origin[2]) as f32,
-    );
-    let p = inv * d / room.scale.max(1e-3);
-    let q = (inv * rot).normalize();
+    let world = *CAMERA_POSE.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, q) = if let Some((pos, rot)) = world {
+        let inv = room.turn().inverse();
+        let d = glam::Vec3::new(
+            (pos[0] - room.origin[0]) as f32,
+            (pos[1] - room.origin[1]) as f32,
+            (pos[2] - room.origin[2]) as f32,
+        );
+        (inv * d / room.scale.max(1e-3), (inv * rot).normalize())
+    } else {
+        (*ROOM_CAMERA.lock().unwrap_or_else(|e| e.into_inner()))?
+    };
     let pose = Pose {
         position: p.to_array(),
         orientation: q.to_array(),
@@ -1017,6 +1341,124 @@ impl Running {
         )))
     }
 
+    /// The third-person camera overlay onto its swapchain: its pose and size this frame.
+    fn icon_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Option<(glam::Vec3, glam::Quat, f32)>, String> {
+        let Some(icon) = *CAMERA_ICON.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return Ok(None);
+        };
+        let Some((rgba, size)) = camera_icon_rgba() else {
+            return Ok(None);
+        };
+        if self.icon_chain.as_ref().is_none_or(|c| c.size != *size) {
+            self.icon_chain = Some(self.make_screen(device, *size, wgpu::TextureFormat::Rgba8Unorm)?);
+        }
+        let chain = self.icon_chain.as_mut().expect("made above");
+        let index = chain.swapchain.acquire_image().map_err(|e| e.to_string())?;
+        chain.swapchain.wait_image(xr::Duration::INFINITE).map_err(|e| e.to_string())?;
+        queue.write_texture(
+            chain.images[index as usize].as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: None },
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        chain.swapchain.release_image().map_err(|e| e.to_string())?;
+        Ok(Some(icon))
+    }
+
+    /// `DecoratorMainMenu.renderScene`: the sky, the play-area floor (Visor's 2 x 2 m
+    /// `getPlayAreaSize`) and the sky's last layer, into both eyes, when no world drew them.
+    fn draw_menu_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, open: &Open) {
+        // The sky (its painted dots) lives on with the session, as Visor's statics do.
+        if !MENU_SCENE.load(std::sync::atomic::Ordering::Relaxed) || screen_mode() {
+            return;
+        }
+        if self.eye_ready.contains(&true) {
+            return;
+        }
+        let now = now_ms();
+        let (renderer, sky) = self
+            .menu
+            .get_or_insert_with(|| (menu_scene::Renderer::new(device), menu_sky::MenuSky::new(now)));
+        for k in 0..2 {
+            let size = wgpu::Extent3d { width: open.sizes[k][0], height: open.sizes[k][1], depth_or_array_layers: 1 };
+            if self.eye_held[k].as_ref().is_none_or(|h| h.size() != size || h.format() != menu_scene::FORMAT) {
+                self.eye_held[k] = Some(device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Horizon VR menu eye"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: menu_scene::FORMAT,
+                    // As the game's eyes, which may reuse it.
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }));
+            }
+        }
+        let view_proj = [0, 1].map(|k| {
+            let (pose, fov) = (Pose::from_xr(open.poses[k]), open.fovs[k]);
+            let view = glam::Mat4::from_rotation_translation(pose.rotation(), pose.translation()).inverse();
+            menu_scene::projection(fov.angle_right.tan(), fov.angle_up.tan()) * view
+        });
+        let input = menu_sky_input(now);
+        let mut batches = sky.first(&input);
+        batches.push(menu_scene::floor(2.0, 2.0));
+        batches.extend(sky.last(&input));
+        batches.extend(sky.aim_previews(&input));
+        // `triggerHapticPulseClick` (`HapticFeedback.UI_CLICK`).
+        for (hand, click) in sky.take_haptic_clicks().into_iter().enumerate() {
+            if click {
+                haptic(hand, 2000);
+            }
+        }
+        let targets = [0, 1].map(|k| self.eye_held[k].as_ref().expect("made above"));
+        renderer.draw(device, queue, targets, view_proj, &batches);
+        self.eye_ready = [true, true];
+    }
+
+    /// The keyboard's picture onto its swapchain: its pose and size (meters) this frame.
+    fn keyboard_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Option<(glam::Vec3, glam::Quat, [f32; 2])>, String> {
+        let (texture, rect, pose) = {
+            let kb = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
+            match (&kb.canvas, kb.pose) {
+                (Some((t, r)), Some(p)) => (t.clone(), *r, p),
+                _ => return Ok(None),
+            }
+        };
+        let size = [rect[2], rect[3]];
+        if self.keyboard_chain.as_ref().is_none_or(|c| c.size != size || c.format != texture.format()) {
+            self.keyboard_chain = Some(self.make_screen(device, size, texture.format())?);
+        }
+        let chain = self.keyboard_chain.as_mut().expect("made above");
+        let index = chain.swapchain.acquire_image().map_err(|e| e.to_string())?;
+        chain.swapchain.wait_image(xr::Duration::INFINITE).map_err(|e| e.to_string())?;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: rect[0], y: rect[1], z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            chain.images[index as usize].as_image_copy(),
+            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        chain.swapchain.release_image().map_err(|e| e.to_string())?;
+        // `RenderHelper.renderDisplayQuad`: `QUAD_SCALE` x scale wide.
+        let width = overlay_drag::QUAD_SCALE * pose.scale;
+        Ok(Some((pose.pos, pose.rot, [width, width * size[1] as f32 / size[0] as f32])))
+    }
+
     /// `TelescopeTracker.isViewing`: the spyglass's eyepiece (the controller's aim origin)
     /// within 12 cm of an eye, pointing the way that eye looks.
     fn lens_view(
@@ -1147,6 +1589,37 @@ pub fn eye_drawn(
                     color.format()
                 );
             }
+        }
+        // Visor's `MIXED_REALITY`: `VRShaderMixedReality.drawMirror` into the window's picture.
+        if mirror_mixed()
+            && let Some(settings) = visor_mixed()
+            && let Some((eye, _)) = run.camera
+            && run.mirror_size[0] >= 32
+            && run.mirror_size[1] >= 16
+        {
+            let head = run.room.to_world(run.hmd.translation());
+            let rel = |p: [f64; 3]| {
+                glam::Vec3::new((p[0] - eye.camera[0]) as f32, (p[1] - eye.camera[1]) as f32, (p[2] - eye.camera[2]) as f32)
+            };
+            let inv = view_proj.inverse();
+            // The camera's direction: the middle of its near plane (reversed depth 1).
+            let near = inv * glam::Vec4::new(0.0, 0.0, 1.0, 1.0);
+            let dir = (near.truncate() / near.w).normalize_or_zero();
+            let format = color.format();
+            if run.visor_mix.as_ref().is_none_or(|m| m.format != format) {
+                run.visor_mix = Some(VisorMix::new(device, format));
+            }
+            let size = run.mirror_size;
+            run.visor_mix.as_mut().expect("made above").draw(
+                device,
+                queue,
+                encoder,
+                color,
+                depth,
+                size,
+                VisorMixUniforms { inverse_view_proj: inv, head: rel(head), normal: glam::Vec3::new(-dir.x, 0.0, -dir.z), settings },
+            );
+            return;
         }
         // `MIXED_REALITY`: the window's split picture, keyed at the player's depth.
         if mirror_mixed()
@@ -1321,11 +1794,19 @@ impl Running {
         encoder: &mut wgpu::CommandEncoder,
         depth: &wgpu::TextureView,
     ) {
-        let (Some(format), Some(held)) = (self.mirror_format, self.eye_held[0].as_ref()) else {
+        let e = MIRROR_EYE.load(std::sync::atomic::Ordering::Relaxed);
+        let (Some(format), Some(held)) = (self.mirror_format, self.eye_held[e].as_ref()) else {
             return;
         };
-        let size = self.mirror_size;
-        if mirror_camera() || size[0] < 16 || size[1] < 16 {
+        let grid = mirror_mixed() && visor_mixed().is_some_and(|v| v.grid);
+        let size = if grid {
+            // shortcut: Visor's `with_first_person` draws a centre view; this crops the mirror eye
+            // for both, until Horizon draws a centre pass.
+            [self.mirror_size[0] - self.mirror_size[0] / 2, self.mirror_size[1] - self.mirror_size[1] / 2]
+        } else {
+            self.mirror_size
+        };
+        if (mirror_camera() && !grid) || size[0] < 16 || size[1] < 16 {
             return;
         }
         let (ea, wa) = (held.width() as f32 / held.height().max(1) as f32, size[0] as f32 / size[1] as f32);
@@ -1333,7 +1814,7 @@ impl Running {
         if self.eye_mirror.as_ref().is_none_or(|m| m.format != format) {
             self.eye_mirror = Some(Mixed::new(device, format, None));
         }
-        let held = self.eye_held[0].as_ref().expect("checked above");
+        let held = self.eye_held[e].as_ref().expect("checked above");
         self.eye_mirror
             .as_mut()
             .expect("made above")
@@ -1553,7 +2034,8 @@ impl Running {
             let f = view.fov;
             let h = f.angle_right.max(-f.angle_left);
             let v = f.angle_up.max(-f.angle_down);
-            let height = self.recommended[1].clamp(16, 4096);
+            let scale = f32::from_bits(RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+            let height = ((self.recommended[1] as f32 * scale) as u32).clamp(16, 4096);
             let width = ((height as f32 * h.tan() / v.tan()).round() as u32).clamp(16, 4096);
             fovs[k] = xr::Fovf {
                 angle_left: -h,
@@ -1575,7 +2057,9 @@ impl Running {
         }
         self.lens = self.lens_view(room, &views, sizes[0][1]);
         let camera_size = if mirror_mixed() && self.mirror_size[0] >= 32 && self.mirror_size[1] >= 16 {
-            [(self.mirror_size[0] / 2).min(4096), self.mirror_size[1].min(4096)]
+            // `updateMirrorSize`: half the window's width, and half its height as a 2x2 grid.
+            let grid = visor_mixed().is_some_and(|v| v.grid);
+            [(self.mirror_size[0] / 2).min(4096), (self.mirror_size[1] / if grid { 2 } else { 1 }).min(4096)]
         } else if mirror_camera() && self.mirror_size[0] >= 16 && self.mirror_size[1] >= 16 {
             self.mirror_size.map(|v| v.min(4096))
         } else {
@@ -1600,6 +2084,7 @@ impl Running {
         queue: &wgpu::Queue,
         open: Open,
     ) -> Result<(), String> {
+        self.draw_menu_scene(device, queue, &open);
         let ready = self.eye_ready == [true, true]
             && self
                 .eye_held
@@ -1608,7 +2093,9 @@ impl Running {
                 .all(|(h, s)| h.as_ref().is_some_and(|h| [h.width(), h.height()] == s));
         let panel = self.gui_panel_ready() && self.prepare_panel(device)?;
         let camera = self.camera_screen(device, queue)?;
-        let camera_quad = camera.and_then(|(pose, [w, h])| {
+        let icon = self.icon_frame(device, queue)?;
+        let keyboard = self.keyboard_frame(device, queue)?;
+        let camera_quad = camera.filter(|_| CAMERA_POSE.lock().unwrap_or_else(|e| e.into_inner()).is_some()).and_then(|(pose, [w, h])| {
             let chain = self.camera_chain.as_ref()?;
             let size = chain.size;
             Some(
@@ -1645,18 +2132,51 @@ impl Running {
                     }),
             )
         });
+        let icon_quad = icon.zip(self.icon_chain.as_ref()).map(|((pos, rot, side), chain)| {
+            xr::CompositionLayerQuad::new()
+                .space(&self.space)
+                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .sub_image(xr::SwapchainSubImage::new().swapchain(&chain.swapchain).image_rect(xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di { width: chain.size[0] as i32, height: chain.size[1] as i32 },
+                }))
+                .pose(xr::Posef {
+                    orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
+                    position: xr::Vector3f { x: pos.x, y: pos.y, z: pos.z },
+                })
+                .size(xr::Extent2Df { width: side, height: side })
+        });
+        let keyboard_quad = keyboard.zip(self.keyboard_chain.as_ref()).map(|((pos, rot, [w, h]), chain)| {
+            xr::CompositionLayerQuad::new()
+                .space(&self.space)
+                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .sub_image(xr::SwapchainSubImage::new().swapchain(&chain.swapchain).image_rect(xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di { width: chain.size[0] as i32, height: chain.size[1] as i32 },
+                }))
+                .pose(xr::Posef {
+                    orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
+                    position: xr::Vector3f { x: pos.x, y: pos.y, z: pos.z },
+                })
+                .size(xr::Extent2Df { width: w, height: h })
+        });
+        let after: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = keyboard_quad.iter().map(|q| &**q).collect();
         if !ready && panel {
             let before: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> =
-                camera_quad.iter().map(|q| &**q).collect();
+                camera_quad.iter().chain(icon_quad.iter()).map(|q| &**q).collect();
             return end_panel(
                 &mut self.stream,
                 &self.space,
                 self.screen.as_mut().expect("prepared"),
+                &mut self.wheel_chains,
                 self.held.as_ref().expect("prepared"),
                 device,
                 queue,
                 open.time,
                 &before,
+                &after,
             );
         }
         if !ready {
@@ -1725,19 +2245,22 @@ impl Running {
             .space(&self.space)
             .views(&views);
         let mut before: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = vec![&layer];
-        before.extend(camera_quad.iter().map(|q| &**q));
+        before.extend(camera_quad.iter().chain(icon_quad.iter()).map(|q| &**q));
         if panel {
             return end_panel(
                 &mut self.stream,
                 &self.space,
                 self.screen.as_mut().expect("prepared"),
+                &mut self.wheel_chains,
                 self.held.as_ref().expect("prepared"),
                 device,
                 queue,
                 open.time,
                 &before,
+                &after,
             );
         }
+        before.extend(&after);
         self.stream
             .end(open.time, xr::EnvironmentBlendMode::OPAQUE, &before)
             .map_err(|e| e.to_string())
@@ -2379,6 +2902,19 @@ static MIRROR_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 
 /// `displayMirrorMode`: 0 first person, 1 `THIRD_PERSON` (the handheld camera), 2
 /// `MIXED_REALITY` (the camera, and beside it what is nearer to it than the player, on green).
+/// Visor's `render_scale`: pixels per eye against the runtime's recommended (1.0).
+static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// Visor's `mirror_eye`: 0 left, 1 right.
+static MIRROR_EYE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_render_scale(scale: f32) {
+    RENDER_SCALE.store(scale.clamp(0.5, 5.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn set_mirror_eye(right: bool) {
+    MIRROR_EYE.store(usize::from(right), std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn set_mirror_mode(mode: u8) {
     MIRROR_MODE.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
 }
@@ -2484,6 +3020,10 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     return o;
 }
 @fragment fn fs(o: Out) -> @location(0) vec4<f32> {
+    // A negative vignette: multiply the picture by the colour (Visor's eye tints).
+    if (tint.vignette.x < 0.0) {
+        return vec4<f32>(tint.color.rgb, 1.0);
+    }
     let edge = smoothstep(0.35, 1.1, length(o.uv));
     let a = tint.color.a * mix(1.0, edge, tint.vignette.x);
     return vec4<f32>(tint.color.rgb, a);
@@ -2493,6 +3033,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 struct Tint {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
+    multiply: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
 }
@@ -2521,7 +3062,7 @@ impl Tint {
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make = |blend: wgpu::BlendState| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Horizon VR face effect"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -2539,12 +3080,18 @@ impl Tint {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
             cache: None,
+        });
+        let pipeline = make(wgpu::BlendState::ALPHA_BLENDING);
+        let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let multiply = make(wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add },
+            alpha: keep,
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Horizon VR face effect"),
@@ -2557,7 +3104,7 @@ impl Tint {
             layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
-        Self { format, pipeline, group, uniform }
+        Self { format, pipeline, multiply, group, uniform }
     }
 
     fn draw(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture, tint: ([f32; 4], f32)) {
@@ -2577,8 +3124,226 @@ impl Tint {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if tint.1 < 0.0 { &self.multiply } else { &self.pipeline });
         pass.set_bind_group(0, &self.group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// Visor's mixed reality settings (`VRClientSettings.mixedReality*`), in Visor Mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisorMixed {
+    pub grid: bool,
+    pub alpha_mask: bool,
+    pub first_person: bool,
+    /// RGB, 0..1.
+    pub key_color: [f32; 3],
+}
+
+static VISOR_MIXED: Mutex<Option<VisorMixed>> = Mutex::new(None);
+
+/// Visor Mode's mixed reality mirror (`None`: the Vivecraft one).
+pub fn set_visor_mixed(settings: Option<VisorMixed>) {
+    *VISOR_MIXED.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+}
+
+fn visor_mixed() -> Option<VisorMixed> {
+    *VISOR_MIXED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `drawMirror`'s uniforms: the camera's clip space to the world around it, the head relative
+/// to the camera, the plane's normal (the camera's direction, flat, reversed).
+struct VisorMixUniforms {
+    inverse_view_proj: glam::Mat4,
+    head: glam::Vec3,
+    normal: glam::Vec3,
+    settings: VisorMixed,
+}
+
+/// `vr_mixed_reality.fsh` (VisorModStudio/Visor, MPL-2.0), for wgpu's reversed depth and
+/// top-down texture rows.
+const VISOR_MIX_WGSL: &str = r#"
+@group(0) @binding(0) var color_tex: texture_2d<f32>;
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+struct U {
+    inverse_view_proj: mat4x4<f32>,
+    head: vec4<f32>,
+    normal: vec4<f32>,
+    key: vec4<f32>,
+    // x: as a 2x2 grid, y: alpha mode
+    flags: vec4<f32>,
+}
+@group(0) @binding(2) var<uniform> u: U;
+struct O {
+    @builtin(position) p: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+@vertex fn vs(@builtin(vertex_index) v: u32) -> O {
+    let uv = vec2<f32>(f32((v << 1u) & 2u), f32(v & 2u));
+    var o: O;
+    o.p = vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+fn texel(uv: vec2<f32>) -> vec2<i32> {
+    return vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.9999)) * vec2<f32>(textureDimensions(color_tex)));
+}
+fn nudge_off_key_color(color: vec3<f32>) -> vec3<f32> {
+    let eps = 0.004;
+    let mask = f32(all(abs(color - u.key.rgb) <= vec3<f32>(eps)));
+    let adjust = mix(vec3<f32>(-eps), vec3<f32>(eps), f32(all(u.key.rgb <= vec3<f32>(eps))));
+    return color + mask * adjust;
+}
+// In front of the head's plane: nearer the camera than the player.
+fn in_front(uv: vec2<f32>) -> bool {
+    let depth = textureLoad(depth_tex, texel(uv), 0);
+    if (depth <= 0.0) {
+        return false;
+    }
+    let clip = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let world = u.inverse_view_proj * clip;
+    return dot(world.xyz / world.w - u.head.xyz, u.normal.xyz) >= 0.0;
+}
+@fragment fn fs(o: O) -> @location(0) vec4<f32> {
+    let t = o.uv;
+    var out = vec4<f32>(u.key.rgb, 1.0);
+    let alpha_mode = u.flags.y > 0.5;
+    if (u.flags.x > 0.5) {
+        let s = fract(t * 2.0);
+        if (t.x < 0.5 && t.y >= 0.5) {
+            // bottom left: the full third person
+            out = vec4<f32>(textureLoad(color_tex, texel(s), 0).rgb, 1.0);
+        } else if (t.y < 0.5 && in_front(s)) {
+            if (t.x < 0.5) {
+                var c = textureLoad(color_tex, texel(s), 0).rgb;
+                if (!alpha_mode) {
+                    c = nudge_off_key_color(c);
+                }
+                out = vec4<f32>(c, 1.0);
+            } else if (alpha_mode) {
+                out = vec4<f32>(1.0);
+            }
+        }
+    } else {
+        let s = fract(t * vec2<f32>(2.0, 1.0));
+        if (t.x >= 0.5) {
+            out = vec4<f32>(textureLoad(color_tex, texel(s), 0).rgb, 1.0);
+        } else if (in_front(s)) {
+            out = vec4<f32>(nudge_off_key_color(textureLoad(color_tex, texel(s), 0).rgb), 1.0);
+        }
+    }
+    return out;
+}
+"#;
+
+struct VisorMix {
+    format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    out: Option<wgpu::Texture>,
+}
+
+impl VisorMix {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let mixed = Mixed::new(device, format, None);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Horizon VR Visor mixed reality"),
+            source: wgpu::ShaderSource::Wgsl(VISOR_MIX_WGSL.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Horizon VR Visor mixed reality"),
+            bind_group_layouts: &[Some(&mixed.layout)],
+            ..Default::default()
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Horizon VR Visor mixed reality"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Horizon VR Visor mixed reality"),
+            size: 128,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { format, pipeline, layout: mixed.layout, uniform, out: None }
+    }
+
+    /// The window's picture (`size`) from the camera's colour and depth.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::Texture,
+        depth: &wgpu::TextureView,
+        size: [u32; 2],
+        u: VisorMixUniforms,
+    ) {
+        if self.out.as_ref().is_none_or(|t| [t.width(), t.height()] != size) {
+            self.out = Some(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Horizon VR Visor mixed reality picture"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+        }
+        let alpha = u.settings.grid && u.settings.alpha_mask;
+        let key = if alpha { [0.0; 3] } else { u.settings.key_color };
+        let mut floats = [0f32; 32];
+        floats[..16].copy_from_slice(&u.inverse_view_proj.to_cols_array());
+        floats[16..19].copy_from_slice(&u.head.to_array());
+        floats[20..23].copy_from_slice(&u.normal.to_array());
+        floats[24..27].copy_from_slice(&key);
+        floats[28] = f32::from(u8::from(u.settings.grid));
+        floats[29] = f32::from(u8::from(alpha));
+        let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+        queue.write_buffer(&self.uniform, 0, &bytes);
+        let color_view = color.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Horizon VR Visor mixed reality"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&color_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.uniform.as_entire_binding() },
+            ],
+        });
+        let view = self.out.as_ref().expect("made above").create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Horizon VR Visor mixed reality"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -2920,9 +3685,44 @@ pub fn gui_open() -> bool {
     GUI.lock().unwrap_or_else(|e| e.into_inner()).open
 }
 
+/// Where the laser meets the open menu's panel, in the room.
+pub fn gui_cursor_point() -> Option<glam::Vec3> {
+    let g = GUI.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.open {
+        return None;
+    }
+    let ((centre, turn), [u, v]) = (g.panel?, g.pointer?);
+    Some(centre + turn * glam::Vec3::new((u - 0.5) * g.size[0], (0.5 - v) * g.size[1], 0.0))
+}
+
 /// Where the laser points on the menu, 0..1 across and down.
 pub fn gui_pointer() -> Option<[f32; 2]> {
     GUI.lock().unwrap_or_else(|e| e.into_inner()).pointer
+}
+
+/// Where the offhand laser points on the open menu, for the VR keyboard.
+pub fn gui_offhand_pointer() -> Option<[f32; 2]> {
+    let gui = GUI.lock().unwrap_or_else(|e| e.into_inner());
+    if !gui.open {
+        return None;
+    }
+    let (centre, turn) = gui.panel?;
+    let aim = poses()?.aim[1]?;
+    let normal = turn * glam::Vec3::Z;
+    let dir = aim.direction();
+    let denom = dir.dot(normal);
+    if denom.abs() < 1e-5 {
+        return None;
+    }
+    let t = (centre - aim.translation()).dot(normal) / denom;
+    if t < 0.0 {
+        return None;
+    }
+    let hit = aim.translation() + dir * t;
+    let local = turn.inverse() * (hit - centre);
+    let u = local.x / gui.size[0] + 0.5;
+    let v = 0.5 - local.y / gui.size[1];
+    ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some([u, v])
 }
 
 impl Running {
@@ -3061,8 +3861,45 @@ impl Running {
         {
             self.screen = Some(self.make_screen(device, size, format)?);
         }
+        let wheels = *WHEELS.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, wheel) in wheels.iter().enumerate() {
+            let Some(wheel) = wheel else {
+                continue;
+            };
+            let [_, _, w, h] = wheel_rect(wheel, size);
+            if self.wheel_chains[k].as_ref().is_none_or(|s| s.size != [w, h] || s.format != format) {
+                self.wheel_chains[k] = Some(self.make_screen(device, [w, h], format)?);
+            }
+        }
         Ok(true)
     }
+}
+
+/// A Visor hotbar wheel (`VROverlayHotBar`): a part of the GUI picture (`rect`: x, y, width,
+/// height as fractions of it) shown at its own pose in the room, `size` meters, and blanked out
+/// of the wrist panel.
+#[derive(Clone, Copy, Debug)]
+pub struct Wheel {
+    pub rect: [f32; 4],
+    pub centre: glam::Vec3,
+    pub turn: glam::Quat,
+    pub size: [f32; 2],
+}
+
+static WHEELS: Mutex<[Option<Wheel>; 2]> = Mutex::new([None, None]);
+
+/// The wheels shown this frame (main hand, offhand).
+pub fn set_wheels(wheels: [Option<Wheel>; 2]) {
+    *WHEELS.lock().unwrap_or_else(|e| e.into_inner()) = wheels;
+}
+
+/// A wheel's rectangle in a `size` picture, in pixels, inside it.
+fn wheel_rect(wheel: &Wheel, size: [u32; 2]) -> [u32; 4] {
+    let px = |f: f32, n: u32| ((f.clamp(0.0, 1.0) * n as f32).round() as u32).min(n.saturating_sub(1));
+    let (x, y) = (px(wheel.rect[0], size[0]), px(wheel.rect[1], size[1]));
+    let w = px(wheel.rect[2], size[0]).clamp(1, size[0] - x);
+    let h = px(wheel.rect[3], size[1]).clamp(1, size[1] - y);
+    [x, y, w, h]
 }
 
 /// Ends the frame with the menu panel over the world (`projection`, when the eyes drew).
@@ -3071,12 +3908,15 @@ fn end_panel(
     stream: &mut xr::FrameStream<xr::Vulkan>,
     space: &xr::Space,
     screen: &mut Screen,
+    wheel_chains: &mut [Option<Screen>; 2],
     held: &wgpu::Texture,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     time: xr::Time,
     before: &[&xr::CompositionLayerBase<'_, xr::Vulkan>],
+    after: &[&xr::CompositionLayerBase<'_, xr::Vulkan>],
 ) -> Result<(), String> {
+    let wheels = *WHEELS.lock().unwrap_or_else(|e| e.into_inner());
     {
         let size = [held.width(), held.height()];
         let format = held.format();
@@ -3093,6 +3933,45 @@ fn end_panel(
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_texture(held.as_image_copy(), image.as_image_copy(), held.size());
         queue.submit([encoder.finish()]);
+        // Each wheel's part of the picture to its own swapchain, then blanked on the panel.
+        for (k, wheel) in wheels.iter().enumerate() {
+            let (Some(wheel), Some(chain)) = (wheel, wheel_chains[k].as_mut()) else {
+                continue;
+            };
+            let [x, y, w, h] = wheel_rect(wheel, size);
+            if chain.size != [w, h] {
+                continue;
+            }
+            let i = chain.swapchain.acquire_image().map_err(|e| e.to_string())?;
+            chain.swapchain.wait_image(xr::Duration::INFINITE).map_err(|e| e.to_string())?;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: held,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                chain.images[i as usize].as_image_copy(),
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            queue.submit([encoder.finish()]);
+            chain.swapchain.release_image().map_err(|e| e.to_string())?;
+            let bpp = format.block_copy_size(None).unwrap_or(4);
+            let clear = vec![0u8; (w * h * bpp) as usize];
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: image,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &clear,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            queue.submit(std::iter::empty());
+        }
         // The laser's dot on the menu.
         let (pointer, panel) = {
             let gui = GUI.lock().unwrap_or_else(|e| e.into_inner());
@@ -3194,8 +4073,36 @@ fn end_panel(
                 width: w,
                 height: h,
             });
+        let wheel_quads: Vec<xr::CompositionLayerQuad<'_, xr::Vulkan>> = wheels
+            .iter()
+            .zip(wheel_chains.iter())
+            .filter_map(|(wheel, chain)| {
+                let (wheel, chain) = (wheel.as_ref()?, chain.as_ref()?);
+                let [_, _, w, h] = wheel_rect(wheel, size);
+                (chain.size == [w, h]).then(|| {
+                    xr::CompositionLayerQuad::new()
+                        .space(space)
+                        .layer_flags(
+                            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                                | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                        )
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(xr::SwapchainSubImage::new().swapchain(&chain.swapchain).image_rect(xr::Rect2Di {
+                            offset: xr::Offset2Di { x: 0, y: 0 },
+                            extent: xr::Extent2Di { width: w as i32, height: h as i32 },
+                        }))
+                        .pose(xr::Posef {
+                            orientation: xr::Quaternionf { x: wheel.turn.x, y: wheel.turn.y, z: wheel.turn.z, w: wheel.turn.w },
+                            position: xr::Vector3f { x: wheel.centre.x, y: wheel.centre.y, z: wheel.centre.z },
+                        })
+                        .size(xr::Extent2Df { width: wheel.size[0], height: wheel.size[1] })
+                })
+            })
+            .collect();
         let mut layers = before.to_vec();
         layers.push(&quad);
+        layers.extend(wheel_quads.iter().map(|q| &**q));
+        layers.extend(after);
         stream
             .end(time, xr::EnvironmentBlendMode::OPAQUE, &layers)
             .map_err(|e| e.to_string())

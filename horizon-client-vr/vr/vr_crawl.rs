@@ -34,7 +34,15 @@ impl Game<'_> {
             && self.player.as_ref().is_some_and(|p| !p.spectator);
         let crawling = active
             && vr_player().as_ref().is_some_and(|vr| {
-                vr.trackers.hmd_pivot_history.average_position(0.2).y * vr.world_scale + 0.1 < CRAWL_THRESHOLD
+                let vs = vr_settings();
+                if vs.visor {
+                    // Visor's TaskRoomCrawl: head height over full height, with an exit margin.
+                    let was = self.player.as_ref().is_some_and(|p| p.vr_crawl);
+                    vr.trackers.hmd_pivot_history.latest().y / super::vr_height::full_height()
+                        <= vs.room_crawl_threshold + if was { 0.03 } else { 0.0 }
+                } else {
+                    vr.trackers.hmd_pivot_history.average_position(0.2).y * vr.world_scale + 0.1 < CRAWL_THRESHOLD
+                }
             });
         if let Some(p) = self.player.as_mut() {
             p.vr_crawl = crawling;

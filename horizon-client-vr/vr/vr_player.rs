@@ -180,6 +180,8 @@ pub(super) struct VrPlayer {
     before: Option<[f64; 3]>,
     /// Trackers' state.
     pub trackers: super::vr_trackers::Trackers,
+    /// ImmersiveMC's tracked immersives (`vr_immersive`).
+    pub immersive: super::vr_immersive::ImmersiveState,
 }
 
 static VR_PLAYER: Mutex<Option<VrPlayer>> = Mutex::new(None);
@@ -204,11 +206,14 @@ impl VrPlayer {
             cross_vec: None,
             before: None,
             trackers: Default::default(),
+            immersive: Default::default(),
         }
     }
     pub fn room(&self) -> Room {
+        // Visor's recenterOrigin: the room sits `getCameraOffsetWorld` above the player.
+        let offset = f64::from(super::vr_height::camera_offset() * self.world_scale);
         Room {
-            origin: self.room_origin,
+            origin: [self.room_origin[0], self.room_origin[1] + offset, self.room_origin[2]],
             rotation: self.world_rotation.to_radians(),
             scale: self.world_scale,
         }
@@ -235,6 +240,26 @@ impl VrPlayer {
     /// The right stick's snap turn (`MCVR` axis snap turning).
     fn snap_turn(&mut self, axis: f32) {
         let increment = settings::world_rotation_increment();
+        let vs = super::vr_settings::vr_settings();
+        if vs.visor {
+            // Visor's GameActionRotate: smooth turns by the sensitivity (radians) a tick, a snap
+            // past 0.5 waits for the stick to come back under 0.5.
+            if self.snapped {
+                if axis.abs() < 0.5 {
+                    self.snapped = false;
+                }
+                return;
+            }
+            if increment == 0.0 {
+                if axis != 0.0 {
+                    self.world_rotation = (self.world_rotation - (axis * vs.smooth_sensitivity).to_degrees()) % 360.0;
+                }
+            } else if axis.abs() > 0.5 {
+                self.world_rotation = (self.world_rotation - increment * axis.signum()) % 360.0;
+                self.snapped = true;
+            }
+            return;
+        }
         if increment == 0.0 {
             // Smooth rotation: `worldRotationXSensitivity` 1, 10 degrees at a full push.
             // shortcut: per tick, where Vivecraft turns per frame.
@@ -305,6 +330,7 @@ impl Game<'_> {
             super::vr_run::vr_run_reset();
             super::vr_climb_claws::vr_boots_reset();
             super::vr_radial::vr_radial_reset();
+            super::vr_hotbar::vr_hotbar_reset();
             // A simulated look can have been saved in `vr_pre_tick` but never consumed if
             // tracking stops before `vr_post_tick`.  Do not apply it to a later real-VR tick.
             *SIM_LOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -318,7 +344,12 @@ impl Game<'_> {
         };
         let player_yaw = self.yaw;
         let joined = self.resident_entities.local_player.join();
-        let world_scale = super::vr_settings::vr_settings().world_scale;
+        for (key, arg) in super::vr_height::tick(&poses, self.screen != Screen::Playing) {
+            let args: Vec<horizon_client::text::Text> = arg.into_iter().map(horizon_client::text::Text::literal).collect();
+            self.chat_line(horizon_client::text::Text::translate(key, &args));
+        }
+        // Visor: the world scale times `getHeightFactor`.
+        let world_scale = super::vr_settings::vr_settings().world_scale * super::vr_height::height_factor();
         let mut guard = vr_player();
         let vr = guard.get_or_insert_with(VrPlayer::new);
         vr.world_scale = world_scale;
@@ -352,11 +383,26 @@ impl Game<'_> {
         // `freemoveDirection` by `vrFreeMoveMode`.
         if !self.riding.is_some() {
             let s = super::vr_settings::vr_settings();
+            let flying = self.player.as_ref().is_some_and(|p| p.flying);
+            let swimming = self.player.as_ref().is_some_and(|p| p.swimming);
+            if s.visor && !s.seated {
+                // Visor's getRotationElement (the headset while swimming).
+                use super::vr_settings::RotationMode;
+                let mode = if flying { s.rotation_fly_mode } else { s.rotation_mode };
+                let hmd = || yaw_of(data.room.dir_to_world(poses.hmd.direction()));
+                self.yaw = match mode {
+                    _ if swimming => hmd(),
+                    RotationMode::Hmd => hmd(),
+                    RotationMode::MainHand => yaw_of(data.controller_dir(0)),
+                    RotationMode::Offhand => yaw_of(data.controller_dir(1)),
+                };
+            } else {
             self.yaw = match if s.seated { super::vr_settings::FreeMove::Hmd } else { s.free_move } {
                 super::vr_settings::FreeMove::Controller => yaw_of(data.controller_dir(1)),
                 super::vr_settings::FreeMove::Hmd => yaw_of(data.room.dir_to_world(poses.hmd.direction())),
                 super::vr_settings::FreeMove::RunInPlace => super::vr_run::vr_run_yaw().unwrap_or(self.yaw),
             };
+            }
         }
     }
 
@@ -375,6 +421,8 @@ impl Game<'_> {
             self.yaw = yaw;
             self.pitch = pitch;
         }
+        // ImmersiveMC without VR (`vr_immersive`).
+        self.vr_immersive_desktop_tick();
         let Some(poses) = horizon_vr::poses() else {
             return Ok(());
         };
@@ -472,6 +520,50 @@ impl Game<'_> {
             .player
             .as_ref()
             .map_or((false, false), |p| (p.fall_flying, p.swimming));
+        let vs = super::vr_settings::vr_settings();
+        if vs.visor {
+            // Visor's look: the blocking hand, the using hand (compatible look), the walking
+            // device while sprint-jumping, gliding or swimming forward, the aim (not compatible),
+            // else the headset.
+            use super::vr_settings::RotationMode;
+            let hand_look = |c: usize| {
+                let d = data.controller_dir(c);
+                (yaw_of(d), -pitch_of(d))
+            };
+            let p = self.player.as_ref();
+            let used = self.used_hand().map(|h| usize::from(h == super::Hand::Off));
+            let blocking = used.filter(|&c| self.vr_hand_stack(c).is_some_and(|s| &*s.item == "minecraft:shield"));
+            let sprint_jump = p.is_some_and(|p| p.sprinting && p.jumping);
+            let forward_swim = swimming && horizon_vr::pad().is_some_and(|pad| pad.left[1] > 0.0);
+            let flying = p.is_some_and(|p| p.flying);
+            let (yaw, pitch) = if let Some(c) = blocking {
+                hand_look(c)
+            } else if let (true, Some(c)) = (vs.compatible_look_direction, used) {
+                hand_look(c)
+            } else if sprint_jump || gliding || forward_swim {
+                match if flying { vs.rotation_fly_mode } else { vs.rotation_mode } {
+                    RotationMode::MainHand => hand_look(0),
+                    RotationMode::Offhand => hand_look(1),
+                    RotationMode::Hmd => {
+                        let d = data.hmd_dir();
+                        (yaw_of(d), -pitch_of(d))
+                    }
+                }
+            } else if let (false, Some(cross)) = (vs.compatible_look_direction, cross) {
+                let d = [cross[0] - eye[0], cross[1] - eye[1], cross[2] - eye[2]];
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if len == 0.0 {
+                    return;
+                }
+                ((-d[0]).atan2(d[2]).to_degrees() as f32, (-d[1] / len).clamp(-1.0, 1.0).asin().to_degrees() as f32)
+            } else {
+                let d = data.hmd_dir();
+                (yaw_of(d), -pitch_of(d))
+            };
+            let turn = wrap_degrees(yaw - self.yaw);
+            self.turn_player(f64::from(turn / 0.15), f64::from((pitch - self.pitch) / 0.15));
+            return;
+        }
         let (yaw, pitch) = match cross {
             Some(cross) if !gliding && !swimming => {
                 // Backwards: from the crosshair to the eyes.
@@ -565,6 +657,11 @@ impl Game<'_> {
         let mut up = bb;
         for i in 0..=(10 + extra) {
             up = up.move_by(WVec3::new(0.0, 0.1, 0.0));
+            // ImmersiveMC: no stepping up onto a block with an immersive.
+            let (lo, hi) = ([up.min(Axis::X), up.min(Axis::Y), up.min(Axis::Z)], [up.max(Axis::X), up.max(Axis::Y), up.max(Axis::Z)]);
+            if self.vr_immersive_blocks(lo, hi) {
+                break;
+            }
             if self.vr_no_collision(up)? {
                 let player = self.player.as_mut().expect("checked");
                 player.position.x = x;

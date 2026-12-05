@@ -791,6 +791,38 @@ fn remove_launcher_instance(dest: &Path, say: Say) -> R<bool> {
     Ok(true)
 }
 
+/// Installs ImmersiveMC (in the game since 0.4, not installed by default) and turns it on or off,
+/// for Horizon VR only: `immersivemc.txt` in the install folder and, when the Horizon launcher is
+/// there, in its Horizon VR instance. Other Horizon instances are left alone.
+pub fn set_immersive(dest: &str, on: bool, say: Say) -> R<()> {
+    let dest = full_path(dest);
+    if read_version(&dest.join("version.txt")).is_none() {
+        return Err("Install Horizon VR first.".into());
+    }
+    let mut dirs = vec![dest];
+    let instance = env_dir("APPDATA").join(r"horizon\instances\horizon-vr");
+    if launcher_exe().exists() && instance.is_dir() {
+        dirs.push(instance);
+    }
+    for d in dirs {
+        // The game's own ImmersiveMC file: installed (its settings page shows, VR or not) and
+        // on or off; the player's other ImmersiveMC settings are kept.
+        let file = d.join("immersivemc.txt");
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let mut lines: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with("immersivemc.installed:") && !l.starts_with("immersivemc.enabled:"))
+            .collect();
+        let enabled = format!("immersivemc.enabled:{on}");
+        lines.push("immersivemc.installed:true");
+        lines.push(&enabled);
+        lines.push("");
+        fs::write(&file, lines.join("\r\n")).map_err(|e| format!("{}: {e}", file.display()))?;
+        say(&format!("ImmersiveMC {} in {}", if on { "on" } else { "off" }, file.display()));
+    }
+    Ok(())
+}
+
 /// Before each start: Horizon's Zoom mod into the VR instance (its own game folder has none),
 /// from the player's main Horizon folder, on (`mod.zoom`) unless they turned it off.
 fn copy_zoom() {
@@ -863,6 +895,7 @@ struct Args {
     uninstall: bool,
     update: bool,
     check: bool,
+    immersive: Option<bool>,
     from_launcher: bool,
     install_dir: Option<String>,
     minecraft_dir: Option<String>,
@@ -881,6 +914,8 @@ fn parse_args() -> Args {
             "uninstall" => a.uninstall = true,
             "update" => a.update = true,
             "check" => a.check = true,
+            "immersivemc" => a.immersive = Some(true),
+            "noimmersivemc" => a.immersive = Some(false),
             "fromlauncher" => a.from_launcher = true,
             "installdir" => a.install_dir = it.next(),
             "minecraftdir" => a.minecraft_dir = it.next(),
@@ -914,7 +949,14 @@ fn main() {
         let mc = a.minecraft_dir.clone().unwrap_or_else(|| find_minecraft().display().to_string());
         let jar = a.server_jar.clone().unwrap_or_else(find_server_jar);
         let print = |t: &str| println!("{t}");
-        let r = if a.uninstall {
+        let r = if let Some(on) = a.immersive.filter(|_| !a.uninstall && !a.update && !a.repair) {
+            // `-ImmersiveMC` alone sets it on an install; with no install yet, it installs first.
+            if read_version(&full_path(&dest).join("version.txt")).is_none() {
+                install(&dest, &mc, &jar, &print, None).and_then(|()| set_immersive(&dest, on, &print))
+            } else {
+                set_immersive(&dest, on, &print)
+            }
+        } else if a.uninstall {
             uninstall(&dest, &print)
         } else if a.update {
             update(&dest, &mc, &jar, &print).map(drop)

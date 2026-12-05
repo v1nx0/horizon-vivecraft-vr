@@ -89,6 +89,25 @@ $r = Silent @('-InstallDir', $dest)
 Check 'reinstall removes old files' ($r.Code -eq 0 -and -not (Test-Path (Join-Path $dest 'exporters\stale.txt')))
 Check 'reinstall keeps the prepared files' (Test-Path (Join-Path $dest '.local\horizon-client\26.3'))
 
+# ImmersiveMC: not installed by default; -ImmersiveMC installs it and turns it on in this
+# install's immersivemc.txt only (the launcher is pointed away, so no instance is touched),
+# keeping the player's other ImmersiveMC settings; a reinstall keeps it; -NoImmersiveMC turns it
+# off (still installed).
+$imTxt = Join-Path $dest 'immersivemc.txt'
+Check 'ImmersiveMC is not installed after install' (-not (Test-Path $imTxt))
+Set-Content $imTxt 'immersivemc.useChestImmersive:false'
+$r = Silent @('-ImmersiveMC', '-InstallDir', $dest)
+$text = Get-Content $imTxt -Raw
+Check 'Install ImmersiveMC installs and turns it on' ($r.Code -eq 0 -and $text -match 'immersivemc\.installed:true' -and $text -match 'immersivemc\.enabled:true' -and $text -match 'useChestImmersive:false')
+Remove-Item (Join-Path $dest 'version.txt')
+$r = Silent @('-InstallDir', $dest)
+Check 'a reinstall keeps ImmersiveMC on' ($r.Code -eq 0 -and (Get-Content $imTxt -Raw) -match 'immersivemc\.enabled:true')
+$r = Silent @('-NoImmersiveMC', '-InstallDir', $dest)
+$text = Get-Content $imTxt -Raw
+Check '-NoImmersiveMC turns it off' ($r.Code -eq 0 -and $text -match 'immersivemc\.enabled:false' -and ([regex]::Matches($text, 'immersivemc\.enabled')).Count -eq 1)
+$r = Silent @('-ImmersiveMC', '-InstallDir', (Join-Path $work 'nowhere'), '-ServerJar', (Join-Path $fakeHome 'Downloads\server-1.21.4.jar'))
+Check 'Install ImmersiveMC without Horizon VR installs first (here refused)' ($r.Code -eq 1)
+
 # The running game is noticed, even with a trailing backslash on the folder.
 $game = Start-Process (Join-Path $dest 'horizon-client.exe') -ArgumentList '--resources', "`"$dest\.local\horizon-client\26.3`"" -WorkingDirectory $dest -PassThru
 Start-Sleep 5

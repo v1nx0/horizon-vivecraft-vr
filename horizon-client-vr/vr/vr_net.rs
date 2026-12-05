@@ -283,9 +283,15 @@ impl Game<'_> {
             return;
         }
         *vr_net() = Some(Net { version: LEGACY, allows_direct_teleport: true, ..Default::default() });
+        // ImmersiveMC's channel too, when it is on (`vr_immersive`): NUL-separated names.
+        let mut channels = CHANNEL.as_bytes().to_vec();
+        if super::vr_immersive_settings::im_active() {
+            channels.push(0);
+            channels.extend_from_slice(super::vr_immersive::IMC_CHANNEL.as_bytes());
+        }
         self.send(S::CustomPayload(CustomPayload {
             channel: "minecraft:register".into(),
-            data: CHANNEL.as_bytes().to_vec(),
+            data: channels,
         }));
         let vr = if horizon_vr::requested() { "VR" } else { "NONVR" };
         let mut b = vec![id::VERSION];

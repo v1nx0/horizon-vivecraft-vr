@@ -5,6 +5,7 @@
 use horizon_hooks::pages::{Act, Label, Page, Place, Row};
 use horizon_hooks::settings::Store;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `VRSettings.FreeMove` (the ones a standing player picks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,113 @@ pub(crate) struct VrSettings {
     pub crosshair: bool,
     /// `useFOVReduction`: darken the eyes' edges while walking (comfort vignette).
     pub fov_reduction: bool,
+    /// Visor mode (VisorModStudio/Visor, MPL-2.0): Visor's hands and Visor's room tasks
+    /// instead of Vivecraft's.
+    pub visor: bool,
+    /// Visor's `room_sneak.threshold`, `room_crawl.threshold`, `room_jump.threshold`: head
+    /// height over full height.
+    pub room_sneak_threshold: f32,
+    pub room_crawl_threshold: f32,
+    pub room_jump_threshold: f32,
+    /// Visor's `swing.speed_threshold` and `swing.in_creative`.
+    pub swing_speed_threshold: f32,
+    pub swing_in_creative: bool,
+    /// Visor's `rotation_mode` / `rotation_fly_mode`: what walking (flying) follows.
+    pub rotation_mode: RotationMode,
+    pub rotation_fly_mode: RotationMode,
+    /// Visor's `world_rotation.smooth_sensitivity` (radians per tick at a full push).
+    pub smooth_sensitivity: f32,
+    /// Visor's `gui.hotbar.*`.
+    pub hotbar_hud_disabled: bool,
+    /// Visor's `rendering.render_scale` and `rendering.mirror_eye` (right when true).
+    pub render_scale: f32,
+    /// Visor's `third_person.fov`, `effects.self_shadow`, `vr_body.body_haptics`.
+    pub third_person_fov: f32,
+    /// Visor's `third_person.camera.blockPos` and `camera.rotation`: the room camera (x, y, z;
+    /// x, y, z, w), its -Z looking.
+    pub third_person_camera_pos: [f32; 3],
+    pub third_person_camera_rot: [f32; 4],
+    /// Visor's `mixed_reality.*`: `render_hands`, `as_grid_2_x_2`, `with_first_person`,
+    /// `alpha_mask`, `fov`, `keyColor` (RGB), `aspectRatio`.
+    pub mr_render_hands: bool,
+    pub mr_grid: bool,
+    pub mr_first_person: bool,
+    pub mr_alpha_mask: bool,
+    pub mr_fov: f32,
+    pub mr_key_color: [u8; 3],
+    pub mr_aspect: f32,
+    /// Visor's `keyboardLayoutsRaw` (a bit per `vr_keyboard::LAYOUTS`) and `keyboardAutoLayout`.
+    pub keyboard_layouts: u16,
+    pub keyboard_auto_layout: bool,
+    pub self_shadow: bool,
+    pub body_haptics: bool,
+    pub mirror_eye_right: bool,
+    pub hotbar_center_radius: f32,
+    pub hotbar_hysteresis: f32,
+    pub hotbar_slot_numbers: bool,
+    pub compatible_look_direction: bool,
+    pub auto_sprint: bool,
+    pub sprint_threshold: f32,
+    pub room_dismount_vehicle: bool,
+    pub room_consume: bool,
+    /// Visor's eye effects: `low_health_indicator`, `hit_indicator`, `freeze`, `pumpkin`.
+    pub low_health_indicator: bool,
+    pub hit_indicator: bool,
+    pub freeze_effect: bool,
+    pub pumpkin_effect: bool,
+    /// Visor's height: `mode`, `adjustment`, `units` (imperial), `auto`, `standing` (the head
+    /// pivot's height, -1 unmeasured).
+    pub height_mode: HeightMode,
+    pub height_adjustment: HeightAdjustment,
+    pub height_imperial: bool,
+    pub height_auto: bool,
+    pub full_height: f32,
+}
+
+/// Visor's `HeightMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeightMode {
+    MatchModel,
+    RealSize,
+}
+/// Visor's `HeightAdjustment`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeightAdjustment {
+    WorldScale,
+    CameraOffset,
+}
+
+/// Visor's `RotationMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RotationMode {
+    Offhand,
+    MainHand,
+    Hmd,
+}
+
+impl RotationMode {
+    const ALL: [Self; 3] = [Self::Offhand, Self::MainHand, Self::Hmd];
+    fn key(self) -> &'static str {
+        match self {
+            Self::Offhand => "OFFHAND",
+            Self::MainHand => "MAIN_HAND",
+            Self::Hmd => "HMD",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Offhand => "visor.options.enum.rotation_mode.offhand",
+            Self::MainHand => "visor.options.enum.rotation_mode.main_hand",
+            Self::Hmd => "visor.options.enum.rotation_mode.hmd",
+        }
+    }
+    fn parse(v: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == v)
+    }
+    fn next(self, back: bool) -> Self {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + if back { 2 } else { 1 }) % 3]
+    }
 }
 
 /// `VRSettings.MirrorMode` (the ones the port draws).
@@ -96,6 +204,49 @@ impl Default for VrSettings {
             weapon_collision: true,
             crosshair: true,
             fov_reduction: false,
+            visor: false,
+            room_sneak_threshold: 0.85,
+            room_crawl_threshold: 0.7,
+            room_jump_threshold: 1.05,
+            swing_speed_threshold: 3.0,
+            swing_in_creative: true,
+            rotation_mode: RotationMode::Hmd,
+            rotation_fly_mode: RotationMode::Offhand,
+            smooth_sensitivity: 0.06,
+            hotbar_hud_disabled: true,
+            render_scale: 1.0,
+            third_person_fov: 40.0,
+            third_person_camera_pos: [-1.0, 2.4, 2.75],
+            third_person_camera_rot: [0.2246, 0.1873, 0.0440, -0.9552],
+            mr_render_hands: false,
+            mr_grid: true,
+            mr_first_person: true,
+            mr_alpha_mask: false,
+            mr_fov: 40.0,
+            mr_key_color: [0, 0, 0],
+            mr_aspect: 16.0 / 9.0,
+            keyboard_layouts: 1,
+            keyboard_auto_layout: true,
+            self_shadow: true,
+            body_haptics: false,
+            mirror_eye_right: false,
+            hotbar_center_radius: 50.0,
+            hotbar_hysteresis: 7.0,
+            hotbar_slot_numbers: false,
+            compatible_look_direction: true,
+            auto_sprint: true,
+            sprint_threshold: 0.9,
+            room_dismount_vehicle: true,
+            room_consume: true,
+            low_health_indicator: true,
+            hit_indicator: true,
+            freeze_effect: true,
+            pumpkin_effect: true,
+            height_mode: HeightMode::MatchModel,
+            height_adjustment: HeightAdjustment::CameraOffset,
+            height_imperial: false,
+            height_auto: true,
+            full_height: -1.0,
         }
     }
 }
@@ -126,7 +277,52 @@ fn push(s: VrSettings) {
         Mirror::ThirdPerson => 1,
         Mirror::MixedReality => 2,
     });
-    horizon_vr::set_camera_fov(s.camera_fov);
+    // Visor's third person and mixed reality: a camera fixed in the room (`thirdPersonCameraPos`,
+    // `..Rotation`), at the mode's FOV.
+    let visor_third = s.visor && s.mirror != Mirror::FirstPerson;
+    horizon_vr::set_room_camera(visor_third.then(|| room_camera(&s)));
+    horizon_vr::set_camera_fov(match s.mirror {
+        Mirror::ThirdPerson if s.visor => s.third_person_fov,
+        Mirror::MixedReality if s.visor => s.mr_fov,
+        _ => s.camera_fov,
+    });
+    horizon_vr::set_visor_mixed(s.visor.then_some(horizon_vr::VisorMixed {
+        grid: s.mr_grid,
+        alpha_mask: s.mr_alpha_mask,
+        first_person: s.mr_first_person,
+        key_color: s.mr_key_color.map(|c| f32::from(c) / 255.0),
+    }));
+    horizon_vr::set_render_scale(if s.visor { s.render_scale } else { 1.0 });
+    horizon_vr::set_mirror_eye(s.visor && s.mirror_eye_right);
+}
+
+/// The room camera's pose from the settings.
+pub(crate) fn room_camera(s: &VrSettings) -> (glam::Vec3, glam::Quat) {
+    let r = s.third_person_camera_rot;
+    let q = glam::Quat::from_xyzw(r[0], r[1], r[2], r[3]);
+    (glam::Vec3::from_array(s.third_person_camera_pos), if q.length_squared() > 1e-6 { q.normalize() } else { glam::Quat::IDENTITY })
+}
+
+/// `VRClientSettings.updateThirdPersonCamera` (saved with the options).
+pub(crate) fn set_room_camera(pos: glam::Vec3, rot: glam::Quat) {
+    change(|s| {
+        s.third_person_camera_pos = pos.to_array();
+        s.third_person_camera_rot = rot.to_array();
+    });
+}
+
+/// Comma-separated floats, `N` of them.
+fn floats<const N: usize>(v: &str) -> Option<[f32; N]> {
+    let mut out = [0.0; N];
+    let mut it = v.split(',');
+    for o in &mut out {
+        *o = it.next()?.trim().parse().ok().filter(|f: &f32| f.is_finite())?;
+    }
+    it.next().is_none().then_some(out)
+}
+
+fn joined(v: &[f32]) -> String {
+    v.iter().map(f32::to_string).collect::<Vec<_>>().join(",")
 }
 
 const INCREMENTS: [f32; 6] = [0.0, 10.0, 30.0, 45.0, 90.0, 180.0];
@@ -201,6 +397,111 @@ impl Store for Lines {
                 "weaponCollision" => flag(&mut s.weapon_collision),
                 "crosshair" => flag(&mut s.crosshair),
                 "fovReduction" => flag(&mut s.fov_reduction),
+                "visor" => flag(&mut s.visor),
+                "swingInCreative" => flag(&mut s.swing_in_creative),
+                "hotbarHudDisabled" => flag(&mut s.hotbar_hud_disabled),
+                "hotbarSlotNumbers" => flag(&mut s.hotbar_slot_numbers),
+                "selfShadow" => flag(&mut s.self_shadow),
+                "keyboardAutoLayout" => flag(&mut s.keyboard_auto_layout),
+                "keyboardLayoutsRaw" => s.keyboard_layouts = super::vr_keyboard::parse_layouts(value),
+                "bodyHaptics" => flag(&mut s.body_haptics),
+                "thirdPersonFov" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.third_person_fov = v.round().clamp(0.0, 150.0);
+                    }
+                }
+                "mirrorEye" => s.mirror_eye_right = value == "RIGHT",
+                "thirdPersonCameraPos" => {
+                    if let Some(v) = floats::<3>(value) {
+                        s.third_person_camera_pos = v;
+                    }
+                }
+                "thirdPersonCameraRotation" => {
+                    if let Some(v) = floats::<4>(value) {
+                        s.third_person_camera_rot = v;
+                    }
+                }
+                "mixedRealityRenderHands" => flag(&mut s.mr_render_hands),
+                "mixedRealityAsGrid2x2" => flag(&mut s.mr_grid),
+                "mixedRealityWithFirstPerson" => flag(&mut s.mr_first_person),
+                "mixedRealityAlphaMask" => flag(&mut s.mr_alpha_mask),
+                "mixedRealityFov" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.mr_fov = v.round().clamp(0.0, 150.0);
+                    }
+                }
+                "mixedRealityKeyColor" => {
+                    if let Some(v) = floats::<3>(value) {
+                        s.mr_key_color = v.map(|c| c.clamp(0.0, 255.0) as u8);
+                    }
+                }
+                "mixedRealityAspectRatio" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        s.mr_aspect = v;
+                    }
+                }
+                "renderScale" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.render_scale = nearest_of(&SCALES, v);
+                    }
+                }
+                "hotbarCenterRadius" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.hotbar_center_radius = nearest_of(&RADII, v);
+                    }
+                }
+                "hotbarHysteresis" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.hotbar_hysteresis = nearest_of(&MARGINS, v);
+                    }
+                }
+                "compatibleLookDirection" => flag(&mut s.compatible_look_direction),
+                "autoSprint" => flag(&mut s.auto_sprint),
+                "roomDismountVehicle" => flag(&mut s.room_dismount_vehicle),
+                "roomConsume" => flag(&mut s.room_consume),
+                "lowHealthIndicator" => flag(&mut s.low_health_indicator),
+                "hitIndicator" => flag(&mut s.hit_indicator),
+                "freezeEffect" => flag(&mut s.freeze_effect),
+                "pumpkinEffect" => flag(&mut s.pumpkin_effect),
+                "heightAuto" => flag(&mut s.height_auto),
+                "heightMode" => s.height_mode = if value == "REAL_SIZE" { HeightMode::RealSize } else { HeightMode::MatchModel },
+                "heightAdjustment" => {
+                    s.height_adjustment = if value == "WORLD_SCALE" { HeightAdjustment::WorldScale } else { HeightAdjustment::CameraOffset }
+                }
+                "heightUnits" => s.height_imperial = value == "IMPERIAL",
+                "fullHeight" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.full_height = if v >= super::vr_height::MIN_HEIGHT && v <= 2.6 { v } else { -1.0 };
+                    }
+                }
+                "rotationMode" => s.rotation_mode = RotationMode::parse(value).unwrap_or(s.rotation_mode),
+                "rotationFlyMode" => s.rotation_fly_mode = RotationMode::parse(value).unwrap_or(s.rotation_fly_mode),
+                "smoothSensitivity" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.smooth_sensitivity = v.clamp(0.01, 0.2);
+                    }
+                }
+                "sprintThreshold" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.sprint_threshold = v.clamp(0.1, 1.0);
+                    }
+                }
+                "roomSneakThreshold" | "roomCrawlThreshold" | "roomJumpThreshold" | "swingSpeedThreshold" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        let v = v.clamp(0.0, 10.0);
+                        match key {
+                            "roomSneakThreshold" => s.room_sneak_threshold = v,
+                            "roomCrawlThreshold" => s.room_crawl_threshold = v,
+                            "roomJumpThreshold" => s.room_jump_threshold = v,
+                            _ => s.swing_speed_threshold = v,
+                        }
+                    }
+                }
+                // 0.4 betas kept ImmersiveMC here; it has its own file now (`vr_immersive_settings`).
+                "immersiveMC" if on(value) == Some(true) => super::vr_immersive_settings::install(),
                 "displayMirrorMode" => {
                     s.mirror = match value {
                         "THIRD_PERSON" => Mirror::ThirdPerson,
@@ -224,6 +525,32 @@ impl Store for Lines {
         line("vr.worldRotationIncrement", &s.rotation_increment.to_string());
         line("vr.worldScale", &s.world_scale.to_string());
         line("vr.handCameraFov", &s.camera_fov.to_string());
+        line("vr.roomSneakThreshold", &s.room_sneak_threshold.to_string());
+        line("vr.roomCrawlThreshold", &s.room_crawl_threshold.to_string());
+        line("vr.roomJumpThreshold", &s.room_jump_threshold.to_string());
+        line("vr.swingSpeedThreshold", &s.swing_speed_threshold.to_string());
+        line("vr.rotationMode", s.rotation_mode.key());
+        line("vr.rotationFlyMode", s.rotation_fly_mode.key());
+        line("vr.smoothSensitivity", &s.smooth_sensitivity.to_string());
+        line("vr.hotbarCenterRadius", &s.hotbar_center_radius.to_string());
+        line("vr.hotbarHysteresis", &s.hotbar_hysteresis.to_string());
+        line("vr.renderScale", &s.render_scale.to_string());
+        line("vr.thirdPersonFov", &s.third_person_fov.to_string());
+        line("vr.mirrorEye", if s.mirror_eye_right { "RIGHT" } else { "LEFT" });
+        line("vr.thirdPersonCameraPos", &joined(&s.third_person_camera_pos));
+        line("vr.thirdPersonCameraRotation", &joined(&s.third_person_camera_rot));
+        line("vr.mixedRealityFov", &s.mr_fov.to_string());
+        line("vr.mixedRealityKeyColor", &joined(&s.mr_key_color.map(f32::from)));
+        line("vr.mixedRealityAspectRatio", &s.mr_aspect.to_string());
+        line("vr.keyboardLayoutsRaw", &super::vr_keyboard::layout_names(s.keyboard_layouts));
+        line("vr.sprintThreshold", &s.sprint_threshold.to_string());
+        line("vr.heightMode", if s.height_mode == HeightMode::RealSize { "REAL_SIZE" } else { "MATCH_MODEL" });
+        line(
+            "vr.heightAdjustment",
+            if s.height_adjustment == HeightAdjustment::WorldScale { "WORLD_SCALE" } else { "CAMERA_OFFSET" },
+        );
+        line("vr.heightUnits", if s.height_imperial { "IMPERIAL" } else { "METRIC" });
+        line("vr.fullHeight", &s.full_height.to_string());
         line(
             "vr.displayMirrorMode",
             match s.mirror {
@@ -254,6 +581,26 @@ impl Store for Lines {
             ("vr.weaponCollision", s.weapon_collision),
             ("vr.crosshair", s.crosshair),
             ("vr.fovReduction", s.fov_reduction),
+            ("vr.visor", s.visor),
+            ("vr.swingInCreative", s.swing_in_creative),
+            ("vr.hotbarHudDisabled", s.hotbar_hud_disabled),
+            ("vr.hotbarSlotNumbers", s.hotbar_slot_numbers),
+            ("vr.selfShadow", s.self_shadow),
+            ("vr.keyboardAutoLayout", s.keyboard_auto_layout),
+            ("vr.bodyHaptics", s.body_haptics),
+            ("vr.compatibleLookDirection", s.compatible_look_direction),
+            ("vr.autoSprint", s.auto_sprint),
+            ("vr.roomDismountVehicle", s.room_dismount_vehicle),
+            ("vr.roomConsume", s.room_consume),
+            ("vr.lowHealthIndicator", s.low_health_indicator),
+            ("vr.hitIndicator", s.hit_indicator),
+            ("vr.freezeEffect", s.freeze_effect),
+            ("vr.pumpkinEffect", s.pumpkin_effect),
+            ("vr.heightAuto", s.height_auto),
+            ("vr.mixedRealityRenderHands", s.mr_render_hands),
+            ("vr.mixedRealityAsGrid2x2", s.mr_grid),
+            ("vr.mixedRealityWithFirstPerson", s.mr_first_person),
+            ("vr.mixedRealityAlphaMask", s.mr_alpha_mask),
         ] {
             line(k, b(v));
         }
@@ -264,7 +611,35 @@ impl Store for Lines {
 }
 
 /// The page's rows, in order.
-const ROWS: [&str; 26] = [
+/// Visor's `HOTBAR_CENTER_RADIUS` / `HOTBAR_HYSTERESIS_MARGIN` entries.
+const RADII: [f32; 9] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0];
+const MARGINS: [f32; 6] = [0.0, 3.0, 5.0, 7.0, 10.0, 15.0];
+/// Visor's `RENDER_SCALE` entries.
+const SCALES: [f32; 24] = [
+    0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.25, 2.5, 2.75, 3.0, 3.5, 4.0, 4.5, 5.0,
+];
+
+fn nearest_of(all: &[f32], v: f32) -> f32 {
+    all[nearest(all, v)]
+}
+
+const KEYBOARD_LAYOUTS_BUTTON: &str = "visor.options.controls.keyboard_layouts.button";
+const KEYBOARD_LAYOUTS_TITLE: &str = "visor.options.controls.keyboard_layouts.title";
+const KEYBOARD_LAYOUTS_NOTE: &str = "visor.options.controls.keyboard_layouts.always_enabled";
+const KEYBOARD_LAYOUTS_ROW: usize = 66;
+const LAYOUT_LABELS: [&str; super::vr_keyboard::LAYOUTS.len()] = [
+    "horizon.vr.keyboard_layout.english",
+    "horizon.vr.keyboard_layout.russian",
+    "horizon.vr.keyboard_layout.ukrainian",
+    "horizon.vr.keyboard_layout.german",
+    "horizon.vr.keyboard_layout.french",
+    "horizon.vr.keyboard_layout.spanish",
+    "horizon.vr.keyboard_layout.italian",
+    "horizon.vr.keyboard_layout.portuguese",
+    "horizon.vr.keyboard_layout.hungarian",
+];
+
+const ROWS: [&str; KEYBOARD_LAYOUTS_ROW + 1] = [
     "vivecraft.options.FREEMOVE_MODE",
     "vivecraft.options.WORLD_ROTATION_INCREMENT",
     "vivecraft.options.WORLD_SCALE",
@@ -291,10 +666,56 @@ const ROWS: [&str; 26] = [
     "vivecraft.options.WEAPON_COLLISION",
     "vivecraft.options.crosshair",
     "vivecraft.options.FOV_REDUCTION",
+    "horizon.vr.visor",
+    "visor.options.immersion.advanced.room_sneak.threshold",
+    "visor.options.immersion.advanced.room_crawl.threshold",
+    "visor.options.immersion.advanced.room_jump.threshold",
+    "visor.options.immersion.advanced.swing.speed_threshold",
+    "visor.options.immersion.advanced.swing.in_creative",
+    "visor.options.movement.rotation_mode",
+    "visor.options.movement.rotation_fly_mode",
+    "visor.options.movement.world_rotation.smooth_sensitivity",
+    "visor.options.movement.compatible_look_direction",
+    "visor.options.movement.auto_sprint",
+    "visor.options.movement.sprintThreshold",
+    "visor.options.immersion.room_dismount_vehicle",
+    "visor.options.immersion.room_consume",
+    "visor.options.rendering.effects.eye_effects.low_health_indicator",
+    "visor.options.rendering.effects.eye_effects.hit_indicator",
+    "visor.options.rendering.effects.eye_effects.freeze",
+    "visor.options.rendering.effects.eye_effects.pumpkin",
+    "visor.options.vr_body.height.mode",
+    "visor.options.vr_body.height.adjustment",
+    "visor.options.vr_body.height.units",
+    "visor.options.vr_body.height.auto",
+    "visor.options.vr_body.height.standing",
+    "visor.options.vr_body.height.measure",
+    "visor.options.gui.hotbar.hud_disabled",
+    "visor.options.gui.hotbar.center_radius",
+    "visor.options.gui.hotbar.hysteresis_margin",
+    "visor.options.gui.hotbar.slot_numbers",
+    "visor.options.rendering.render_scale",
+    "visor.options.rendering.mirror_eye",
+    "visor.options.rendering.third_person.fov",
+    "visor.options.rendering.effects.self_shadow",
+    "visor.options.vr_body.body_haptics",
+    "visor.options.rendering.third_person.reposition_camera",
+    "visor.options.rendering.mixed_reality.render_hands",
+    "visor.options.rendering.mixed_reality.as_grid_2_x_2",
+    "visor.options.rendering.mixed_reality.with_first_person",
+    "visor.options.rendering.mixed_reality.alpha_mask",
+    "visor.options.rendering.mixed_reality.fov",
+    "visor.options.gui.keyboard.auto_layout",
+    KEYBOARD_LAYOUTS_BUTTON,
 ];
 
-pub(crate) static PAGE: VrPage = VrPage;
-pub(crate) struct VrPage;
+pub(crate) static PAGE: VrPage = VrPage {
+    keyboard_layouts_open: AtomicBool::new(false),
+};
+pub(crate) struct VrPage {
+    // The registered page framework has no nested navigation; swap its rows in place.
+    keyboard_layouts_open: AtomicBool,
+}
 
 fn onoff(v: bool) -> Label {
     Label::Key(if v { "options.on" } else { "options.off" })
@@ -320,8 +741,25 @@ impl Page for VrPage {
     fn place(&self) -> Place {
         Place::Pause
     }
+    /// Visor's `settingsTextScale` (0.85), in Visor Mode.
+    fn text_scale(&self) -> f32 {
+        if vr_settings().visor { 0.85 } else { 1.0 }
+    }
     fn rows(&self, rows: &mut Vec<Row>) {
         let s = vr_settings();
+        if self.keyboard_layouts_open.load(Ordering::Relaxed) {
+            rows.push(Row::Heading(KEYBOARD_LAYOUTS_TITLE));
+            rows.extend(
+                LAYOUT_LABELS.iter().enumerate().map(|(i, &label)| Row::Toggle {
+                    label,
+                    on: s.keyboard_layouts & (1 << i) != 0,
+                }),
+            );
+            rows.push(Row::text(horizon_client::lang::get(KEYBOARD_LAYOUTS_NOTE)).quiet());
+            rows.push(Row::button("visor.button.load_defaults").half());
+            rows.push(Row::button("gui.back").half());
+            return;
+        }
         let free = match s.free_move {
             FreeMove::Controller => "vivecraft.options.freemove.controller",
             FreeMove::Hmd => "vivecraft.options.freemove.hmd",
@@ -334,6 +772,7 @@ impl Page for VrPage {
         };
         for (i, label) in ROWS.iter().copied().enumerate() {
             rows.push(match i {
+                KEYBOARD_LAYOUTS_ROW => Row::button(label),
                 0 => Row::Cycle { label, value: Label::Key(free) },
                 1 => Row::Cycle { label, value: inc.clone() },
                 2 => Row::Slider {
@@ -362,14 +801,143 @@ impl Page for VrPage {
                         Mirror::MixedReality => "vivecraft.options.mirror.mixed_reality",
                     }),
                 },
+                27..=30 => {
+                    let (v, lo, hi) = match i {
+                        27 => (s.room_sneak_threshold, 0.5, 1.0),
+                        28 => (s.room_crawl_threshold, 0.3, 0.9),
+                        29 => (s.room_jump_threshold, 1.0, 1.2),
+                        _ => (s.swing_speed_threshold, 0.5, 6.0),
+                    };
+                    Row::Slider { label, value: (v - lo) / (hi - lo), text: Label::Value(format!("{v:.2}")) }
+                }
+                32 => Row::Cycle { label, value: Label::Key(s.rotation_mode.label()) },
+                33 => Row::Cycle { label, value: Label::Key(s.rotation_fly_mode.label()) },
+                34 => Row::Slider {
+                    label,
+                    value: (s.smooth_sensitivity - 0.01) / 0.19,
+                    text: Label::Value(format!("{:.2}", s.smooth_sensitivity)),
+                },
+                37 => Row::Slider {
+                    label,
+                    value: (s.sprint_threshold - 0.1) / 0.9,
+                    text: Label::Value(format!("{:.2}", s.sprint_threshold)),
+                },
+                44 => Row::Cycle {
+                    label,
+                    value: Label::Key(if s.height_mode == HeightMode::RealSize { "visor.options.enum.height_mode.real_size" } else { "visor.options.enum.height_mode.match_model" }),
+                },
+                45 => Row::Cycle {
+                    label,
+                    value: Label::Key(if s.height_adjustment == HeightAdjustment::WorldScale {
+                        "visor.options.enum.height_adjustment.world_scale"
+                    } else {
+                        "visor.options.enum.height_adjustment.camera_offset"
+                    }),
+                },
+                46 => Row::Cycle {
+                    label,
+                    value: Label::Key(if s.height_imperial { "visor.options.enum.height_units.imperial" } else { "visor.options.enum.height_units.metric" }),
+                },
+                48 => {
+                    let all = super::vr_height::entries(s.height_imperial);
+                    let h = super::vr_height::full_height();
+                    let i = nearest(&all, h);
+                    Row::Slider {
+                        label,
+                        value: i as f32 / (all.len() - 1).max(1) as f32,
+                        text: Label::Value(super::vr_height::format(h, s.height_imperial)),
+                    }
+                }
+                49 => Row::Cycle { label, value: Label::Key("visor.options.vr_body.height.measure.go") },
+                59 => Row::button(label),
+                64 => Row::Slider {
+                    label,
+                    value: s.mr_fov / 150.0,
+                    text: Label::Value(format!("{:.0}°", s.mr_fov)),
+                },
+                56 => Row::Slider {
+                    label,
+                    value: s.third_person_fov / 150.0,
+                    text: Label::Value(format!("{:.0}°", s.third_person_fov)),
+                },
+                54 => Row::Slider {
+                    label,
+                    value: nearest(&SCALES, s.render_scale) as f32 / (SCALES.len() - 1) as f32,
+                    text: Label::Value(format!("{:.0}%", s.render_scale * 100.0)),
+                },
+                55 => Row::Cycle { label, value: Label::Key(if s.mirror_eye_right { "visor.options.enum.eye.right" } else { "visor.options.enum.eye.left" }) },
+                51 | 52 => {
+                    let (all, v, unit): (&[f32], f32, &str) =
+                        if i == 51 { (&RADII, s.hotbar_center_radius, "") } else { (&MARGINS, s.hotbar_hysteresis, "°") };
+                    Row::Slider {
+                        label,
+                        value: nearest(all, v) as f32 / (all.len() - 1) as f32,
+                        text: Label::Value(format!("{v:.0}{unit}")),
+                    }
+                }
                 _ => Row::Cycle { label, value: onoff(self.flag(&s, i)) },
             });
         }
     }
     fn act(&self, row: usize, act: Act) {
+        if self.keyboard_layouts_open.load(Ordering::Relaxed) {
+            if matches!(act, Act::Press | Act::PressBack) {
+                let count = LAYOUT_LABELS.len();
+                if (1..=count).contains(&row) {
+                    change(|s| s.keyboard_layouts ^= 1 << (row - 1));
+                } else if row == count + 2 {
+                    change(|s| s.keyboard_layouts = VrSettings::default().keyboard_layouts);
+                } else if row == count + 3 {
+                    self.keyboard_layouts_open.store(false, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        if row == KEYBOARD_LAYOUTS_ROW && matches!(act, Act::Press | Act::PressBack) {
+            self.keyboard_layouts_open.store(true, Ordering::Relaxed);
+            return;
+        }
         let back = matches!(act, Act::PressBack);
         change(|s| match (row, act) {
             (2, Act::Slide(t)) => s.world_scale = scale_of(t),
+            (27..=30, Act::Slide(t)) => {
+                let t = t.clamp(0.0, 1.0);
+                let step = |lo: f32, hi: f32| ((lo + t * (hi - lo)) * 100.0).round() / 100.0;
+                match row {
+                    27 => s.room_sneak_threshold = step(0.5, 1.0),
+                    28 => s.room_crawl_threshold = step(0.3, 0.9),
+                    29 => s.room_jump_threshold = step(1.0, 1.2),
+                    _ => s.swing_speed_threshold = step(0.5, 6.0),
+                }
+            }
+            (32, Act::Press | Act::PressBack) => s.rotation_mode = s.rotation_mode.next(back),
+            (33, Act::Press | Act::PressBack) => s.rotation_fly_mode = s.rotation_fly_mode.next(back),
+            (56, Act::Slide(t)) => s.third_person_fov = (t.clamp(0.0, 1.0) * 150.0).round(),
+            (64, Act::Slide(t)) => s.mr_fov = (t.clamp(0.0, 1.0) * 150.0).round(),
+            (59, Act::Press | Act::PressBack) => super::vr_third_camera::vr_reposition_camera(),
+            (54, Act::Slide(t)) => s.render_scale = SCALES[(t.clamp(0.0, 1.0) * 23.0).round() as usize],
+            (55, Act::Press | Act::PressBack) => s.mirror_eye_right = !s.mirror_eye_right,
+            (51, Act::Slide(t)) => s.hotbar_center_radius = RADII[(t.clamp(0.0, 1.0) * 8.0).round() as usize],
+            (52, Act::Slide(t)) => s.hotbar_hysteresis = MARGINS[(t.clamp(0.0, 1.0) * 5.0).round() as usize],
+            (34, Act::Slide(t)) => s.smooth_sensitivity = ((0.01 + t.clamp(0.0, 1.0) * 0.19) * 100.0).round() / 100.0,
+            (37, Act::Slide(t)) => s.sprint_threshold = ((0.1 + t.clamp(0.0, 1.0) * 0.9) * 100.0).round() / 100.0,
+            (44, Act::Press | Act::PressBack) => {
+                s.height_mode = if s.height_mode == HeightMode::RealSize { HeightMode::MatchModel } else { HeightMode::RealSize }
+            }
+            (45, Act::Press | Act::PressBack) => {
+                s.height_adjustment = if s.height_adjustment == HeightAdjustment::WorldScale {
+                    HeightAdjustment::CameraOffset
+                } else {
+                    HeightAdjustment::WorldScale
+                }
+            }
+            (46, Act::Press | Act::PressBack) => s.height_imperial = !s.height_imperial,
+            (48, Act::Slide(t)) => {
+                let all = super::vr_height::entries(s.height_imperial);
+                let i = (t.clamp(0.0, 1.0) * (all.len() - 1) as f32).round() as usize;
+                s.full_height = all[i.min(all.len() - 1)];
+            }
+            (49, Act::Press | Act::PressBack) => super::vr_height::start_measure(),
             (16, Act::Slide(t)) => s.camera_fov = (30.0 + t.clamp(0.0, 1.0) * 80.0).round(),
             (0, Act::Press | Act::PressBack) => {
                 let all = [FreeMove::Controller, FreeMove::Hmd, FreeMove::RunInPlace];
@@ -424,9 +992,60 @@ impl VrPage {
             23 => &mut s.weapon_collision,
             24 => &mut s.crosshair,
             25 => &mut s.fov_reduction,
+            26 => &mut s.visor,
+            31 => &mut s.swing_in_creative,
+            35 => &mut s.compatible_look_direction,
+            36 => &mut s.auto_sprint,
+            38 => &mut s.room_dismount_vehicle,
+            39 => &mut s.room_consume,
+            40 => &mut s.low_health_indicator,
+            41 => &mut s.hit_indicator,
+            42 => &mut s.freeze_effect,
+            43 => &mut s.pumpkin_effect,
+            47 => &mut s.height_auto,
+            50 => &mut s.hotbar_hud_disabled,
+            53 => &mut s.hotbar_slot_numbers,
+            57 => &mut s.self_shadow,
+            58 => &mut s.body_haptics,
+            60 => &mut s.mr_render_hands,
+            61 => &mut s.mr_grid,
+            62 => &mut s.mr_first_person,
+            63 => &mut s.mr_alpha_mask,
+            65 => &mut s.keyboard_auto_layout,
             _ => return None,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn vr_keyboard_layouts_page_opens_and_returns() {
+    let page = VrPage {
+        keyboard_layouts_open: AtomicBool::new(false),
+    };
+    let mut rows = Vec::new();
+    page.rows(&mut rows);
+    let entry = rows
+        .iter()
+        .position(|row| *row == Row::button(KEYBOARD_LAYOUTS_BUTTON))
+        .unwrap();
+    page.act(entry, Act::Press);
+
+    rows.clear();
+    page.rows(&mut rows);
+    assert_eq!(rows.first(), Some(&Row::Heading(KEYBOARD_LAYOUTS_TITLE)));
+    assert_eq!(
+        rows.iter().filter(|row| matches!(row, Row::Toggle { .. })).count(),
+        super::vr_keyboard::LAYOUTS.len()
+    );
+    let back = rows
+        .iter()
+        .position(|row| *row == Row::button("gui.back").half())
+        .unwrap();
+    page.act(back, Act::Press);
+    rows.clear();
+    page.rows(&mut rows);
+    assert_eq!(rows.get(entry), Some(&Row::button(KEYBOARD_LAYOUTS_BUTTON)));
 }
 
 /// Vivecraft's English names for the rows (its `assets/vivecraft/lang/en_us.json` wording).
@@ -468,7 +1087,76 @@ static LANG: &horizon_hooks::lang::Files = &[("en_us", r#"{
 "vivecraft.options.RENDER_DEBUG_PLAYER_AXES": "Remote Device Axes",
 "vivecraft.options.WEAPON_COLLISION": "Weapon Collision",
 "vivecraft.options.crosshair": "Crosshair",
-"vivecraft.options.FOV_REDUCTION": "Comfort Vignette"
+"vivecraft.options.FOV_REDUCTION": "Comfort Vignette",
+"horizon.vr.visor": "Visor Mode",
+"visor.options.immersion.advanced.room_sneak.threshold": "Sneak Threshold",
+"visor.options.immersion.advanced.room_crawl.threshold": "Crawl Threshold",
+"visor.options.immersion.advanced.room_jump.threshold": "Jump Threshold",
+"visor.options.immersion.advanced.swing.speed_threshold": "Swing Threshold",
+"visor.options.immersion.advanced.swing.in_creative": "Swing In Creative",
+"visor.options.movement.rotation_mode": "Rotation",
+"visor.options.movement.rotation_fly_mode": "Rotation Fly",
+"visor.options.movement.world_rotation.smooth_sensitivity": "Smooth rotation",
+"visor.options.movement.compatible_look_direction": "Compatible Look",
+"visor.options.movement.auto_sprint": "Auto Sprint",
+"visor.options.movement.sprintThreshold": "Sprint Threshold",
+"visor.options.immersion.room_dismount_vehicle": "Dismount vehicle",
+"visor.options.immersion.room_consume": "Consume",
+"visor.options.rendering.effects.eye_effects.low_health_indicator": "Health Indicator",
+"visor.options.rendering.effects.eye_effects.hit_indicator": "Hit Indicator",
+"visor.options.rendering.effects.eye_effects.freeze": "Freeze Effect",
+"visor.options.rendering.effects.eye_effects.pumpkin": "Pumpkin Effect",
+"visor.options.vr_body.height.mode": "Height Mode",
+"visor.options.vr_body.height.adjustment": "Adjustment",
+"visor.options.vr_body.height.units": "Units",
+"visor.options.vr_body.height.auto": "Auto Height",
+"visor.options.vr_body.height.standing": "Your Height",
+"visor.options.vr_body.height.measure": "Measure Height",
+"visor.options.vr_body.height.measure.go": "Stand straight (3 s)",
+"visor.options.gui.hotbar.hud_disabled": "Disable in HUD",
+"visor.options.gui.hotbar.center_radius": "Center radius",
+"visor.options.gui.hotbar.hysteresis_margin": "Hysteresis",
+"visor.options.gui.hotbar.slot_numbers": "Slot numbers",
+"visor.options.rendering.render_scale": "Render Scale",
+"visor.options.rendering.mirror_eye": "Mirror Eye",
+"visor.options.rendering.third_person.fov": "Third Person FOV",
+"visor.options.rendering.effects.self_shadow": "Self Shadow",
+"visor.options.rendering.third_person.reposition_camera": "Reposition camera",
+"visor.messages.height_auto_hint": "Stand up straight for a moment so Visor can measure your height.",
+"visor.messages.height_auto_set": "Height set to %s. You can adjust it in VR Settings -> VR Body",
+"visor.messages.height_measured": "Height measured: %s",
+"visor.messages.height_calibration_failed": "Height measurement failed: headset pose unavailable. Make sure your headset is on and tracking, then try again.",
+"visor.options.rendering.mixed_reality.fov": "FOV",
+"visor.options.gui.keyboard.auto_layout": "Auto Keyboard",
+"visor.options.controls.keyboard_layouts.button": "Keyboard Layouts...",
+"visor.options.controls.keyboard_layouts.title": "Keyboard layouts",
+"visor.options.controls.keyboard_layouts.always_enabled": "If all layouts are off, English (US) is used as fallback",
+"visor.button.load_defaults": "Load Defaults",
+"horizon.vr.keyboard_layout.english": "English",
+"horizon.vr.keyboard_layout.russian": "Russian",
+"horizon.vr.keyboard_layout.ukrainian": "Ukrainian",
+"horizon.vr.keyboard_layout.german": "German",
+"horizon.vr.keyboard_layout.french": "French",
+"horizon.vr.keyboard_layout.spanish": "Spanish",
+"horizon.vr.keyboard_layout.italian": "Italian",
+"horizon.vr.keyboard_layout.portuguese": "Portuguese",
+"horizon.vr.keyboard_layout.hungarian": "Hungarian",
+"visor.options.rendering.mixed_reality.alpha_mask": "Alpha Mask",
+"visor.options.rendering.mixed_reality.with_first_person": "First Person",
+"visor.options.rendering.mixed_reality.as_grid_2_x_2": "As 2x2 Grid",
+"visor.options.rendering.mixed_reality.render_hands": "Render VR Hands",
+"visor.options.vr_body.body_haptics": "Body Haptics",
+"visor.options.enum.eye.left": "Left",
+"visor.options.enum.eye.right": "Right",
+"visor.options.enum.height_mode.match_model": "Match Model",
+"visor.options.enum.height_mode.real_size": "Real Size",
+"visor.options.enum.height_adjustment.world_scale": "World Scale",
+"visor.options.enum.height_adjustment.camera_offset": "Camera Offset",
+"visor.options.enum.height_units.metric": "Metric",
+"visor.options.enum.height_units.imperial": "Imperial",
+"visor.options.enum.rotation_mode.offhand": "Offhand",
+"visor.options.enum.rotation_mode.main_hand": "Main Hand",
+"visor.options.enum.rotation_mode.hmd": "HMD"
 }"#)];
 
 /// Registers the settings' file, their page and their names. Before the game starts.
@@ -492,4 +1180,13 @@ pub(crate) fn comfort_vignette(moving: bool) -> f32 {
     let step = if on { 0.05 } else { -0.01 };
     s.0 = (s.0 + step * ticks).clamp(0.0, 0.75);
     s.0
+}
+
+fn nearest(all: &[f32], h: f32) -> usize {
+    (0..all.len()).min_by(|&a, &b| (all[a] - h).abs().total_cmp(&(all[b] - h).abs())).unwrap_or(0)
+}
+
+/// Store a measured or estimated full height (`VRClientSettings.setFullHeight`).
+pub(crate) fn set_full_height(h: f32) {
+    change(|s| s.full_height = h);
 }

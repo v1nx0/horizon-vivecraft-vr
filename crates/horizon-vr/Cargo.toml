@@ -13,6 +13,7 @@ wgpu = { version = "30.0.1", default-features = false, features = ["vulkan", "wg
 ash = { version = "0.38", default-features = false }
 glam = "0.30"
 png = "0.18"
+bytemuck = { version = "1.24", features = ["derive"] }
 
 [lints]
 workspace = true

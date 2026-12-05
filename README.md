@@ -74,7 +74,12 @@ game files.
 ## License
 
 LGPL-3.0, like Vivecraft. See [`LICENSE.md`](LICENSE.md). The ported code credits the Vivecraft
-files it comes from.
+files it comes from. The optional ImmersiveMC part (`vr_immersive.rs`, off by default) is ported
+from [ImmersiveMC](https://github.com/hammy275/immersive-mc) by hammy275 (LGPL-3.0) and credits
+its files the same way. The optional Visor mode (the "Visor Mode" VR setting: Visor's hands,
+height, hotbar wheel and settings) is ported from [Visor](https://github.com/VisorModStudio/Visor)
+by VisorModStudio (MPL-2.0); its hotbar wheel sprites ship with their license in
+`crates/horizon-client-render/src/visor_hotbar` (applied by `horizon-hooks.patch`).
 
 ## Donate
 
