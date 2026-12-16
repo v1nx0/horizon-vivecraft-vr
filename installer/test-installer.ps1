@@ -14,6 +14,8 @@ $shortcut = Join-Path $env:HORIZONVR_SHORTCUTS 'Horizon VR.lnk'
 $failed = 0
 # Leave the player's Horizon launcher alone (its instance is checked by hand).
 $env:HORIZONVR_LAUNCHER = Join-Path $work 'no-launcher.exe'
+# The game's data folder (its instances, the Zoom mod) too.
+$env:HORIZON_HOME = Join-Path $work 'horizon'
 $startMenuLink = Join-Path $env:HORIZONVR_SHORTCUTS 'Horizon VR Installer.lnk'
 
 function Check($name, $ok) {
@@ -81,12 +83,39 @@ Check 'uses the shipped exporters (compiles nothing)' ($installLog -notmatch 'om
 $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
 Check 'makes the desktop shortcut' ((Test-Path -LiteralPath $target) -and $target -like '*\install dir\Play Horizon VR.bat')
 
+Check 'an empty install folder is refused' ((Silent @('-InstallDir', '')).Code -eq 1)
+
+# An install that can't finish leaves the old one as it was (a file of it is in use here).
+$held = [IO.File]::Open((Join-Path $dest 'research-lock.json'), 'Open', 'Read', 'Read')
+$before = Get-ChildItem $dest -Recurse -File -Force | Where-Object Name -ne 'version.txt' | ForEach-Object { "$($_.FullName) $($_.Length) $($_.CreationTimeUtc.Ticks)" }
+Remove-Item (Join-Path $dest 'version.txt')
+$r = Silent @('-InstallDir', $dest)
+$held.Close()
+$after = Get-ChildItem $dest -Recurse -File -Force | ForEach-Object { "$($_.FullName) $($_.Length) $($_.CreationTimeUtc.Ticks)" }
+Check 'a failed install changes nothing' ($r.Code -eq 1 -and $r.Out -match 'Nothing was changed' -and -not (Compare-Object $before $after))
+
+# A repair that can't finish (offline, no game beside it) leaves the prepared files.
+$env:HORIZONVR_RELEASES = 'http://127.0.0.1:1/latest.json'
+$r = Exe (Join-Path $dest 'HorizonVR-Installer.exe') @('-Silent', '-Repair', '-InstallDir', $dest)
+Remove-Item Env:HORIZONVR_RELEASES
+Check 'a failed repair keeps the game playable' ($r.Code -eq 1 -and (Test-Path (Join-Path $dest '.local\horizon-client\26.3')) -and
+    (Test-Path (Join-Path $dest 'horizon-client.exe')) -and -not (Test-Path (Join-Path $dest '.local-old')))
+
+# The player's own things in folders the release also uses stay.
+Set-Content (Join-Path $dest 'mods\mine.jar') 'mine'
+Set-Content (Join-Path $dest 'crates\mine.txt') 'mine'
+
 # Reinstall: a file the release no longer ships is removed; the prepared game files stay.
 Set-Content (Join-Path $dest 'exporters\stale.txt') 'old'
 # An older install (the same version is skipped as installed).
-Remove-Item (Join-Path $dest 'version.txt')
+Remove-Item (Join-Path $dest 'version.txt') -ErrorAction SilentlyContinue
 $r = Silent @('-InstallDir', $dest)
 Check 'reinstall removes old files' ($r.Code -eq 0 -and -not (Test-Path (Join-Path $dest 'exporters\stale.txt')))
+Check 'reinstall keeps the player''s mods' ((Get-Content (Join-Path $dest 'mods\mine.jar')) -eq 'mine' -and (Test-Path (Join-Path $dest 'crates\mine.txt')))
+Check 'reinstall leaves no work folders' (-not (Get-ChildItem $dest -Force -Filter '.horizonvr-*'))
+Remove-Item $shortcut
+$r = Silent @('-InstallDir', $dest)
+Check 'installing again makes a missing shortcut' ($r.Code -eq 0 -and $r.Out -match 'already installed' -and (Test-Path $shortcut))
 Check 'reinstall keeps the prepared files' (Test-Path (Join-Path $dest '.local\horizon-client\26.3'))
 
 # ImmersiveMC: not installed by default; -ImmersiveMC installs it and turns it on in this
@@ -188,6 +217,7 @@ Check 'update refuses a release without a checksum' ($r.Code -eq 1 -and $r.Out -
     (Get-Content (Join-Path $dest 'version.txt')).Trim() -ne '9.9.9')
 Write-Release $null $true
 $r = FromInstall @('-Update')
+Check 'update cleans up its download' (-not (Get-ChildItem $env:TEMP -Filter 'horizonvr-update-*' | Where-Object CreationTime -gt $server.StartTime))
 Check 'update installs the newer release' ($r.Code -eq 0 -and (Get-Content (Join-Path $dest 'version.txt')).Trim() -eq '9.9.9')
 $r = FromInstall @('-Update')
 Check "update says when it is up to date ($($r.Code): $($r.Out.Trim()))" ($r.Code -eq 0 -and $r.Out -match 'up to date')
@@ -215,6 +245,13 @@ Check 'uninstall refuses a folder without Horizon VR' ($r.Code -eq 1 -and (Test-
 $legacy = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $work 'HorizonVR-Installer\HorizonVR-Installer.ps1') -Silent -Uninstall -InstallDir $alone 2>&1 | Out-String
 Check "the old installers' .ps1 runs the exe ($LASTEXITCODE)" ($LASTEXITCODE -eq 1 -and $legacy -match 'not installed')
 
+# Uninstalling another folder's install leaves this one's shortcuts.
+$other = Join-Path $work 'install'
+New-Item -ItemType Directory -Force $other | Out-Null
+Copy-Item (Join-Path $dest 'research-lock.json'), (Join-Path $dest 'horizon-base.txt') $other
+$r = Silent @('-Uninstall', '-InstallDir', $other)
+Check 'uninstalling another folder keeps the shortcuts' ($r.Code -eq 0 -and -not (Test-Path $other) -and (Test-Path $shortcut) -and (Test-Path $startMenuLink))
+
 # Uninstall: the game, the prepared files and the shortcut go; the player's worlds and settings stay.
 New-Item -ItemType Directory -Force (Join-Path $dest 'saves\My World') | Out-Null
 Set-Content (Join-Path $dest 'saves\My World\level.dat') 'world'
@@ -224,9 +261,11 @@ $r = Silent @('-Uninstall', '-InstallDir', $dest)
 $left = @(Get-ChildItem $dest -Force | ForEach-Object Name | Sort-Object)
 # Everything the release ships (so a newly shipped file can't be left behind unnoticed).
 $shipped = @(Get-ChildItem (Join-Path $work 'HorizonVR-Installer\files') -Force | ForEach-Object Name) +
-    '.local', '.horizon-cache'
+    '.local', '.horizon-cache' | Where-Object { $_ -notin 'mods', 'crates' } # with the player's own in them
 Check "uninstall keeps only the player's files ($($left -join ','))" ($r.Code -eq 0 -and
-    'options.txt' -in $left -and 'saves' -in $left -and -not ($left | Where-Object { $_ -in $shipped }))
+    'options.txt' -in $left -and 'saves' -in $left -and -not ($left | Where-Object { $_ -in $shipped }) -and
+    -not (Test-Path (Join-Path $dest 'mods\horizon')) -and -not (Test-Path (Join-Path $dest 'crates\horizon-prepare')))
+Check 'uninstall keeps the player''s mods' ((Get-Content (Join-Path $dest 'mods\mine.jar')) -eq 'mine')
 Check 'uninstall keeps the world' ((Get-Content (Join-Path $dest 'saves\My World\level.dat')) -eq 'world')
 Check 'uninstall removes the shortcuts' (-not (Test-Path $shortcut) -and -not (Test-Path $startMenuLink))
 
@@ -236,8 +275,54 @@ Get-ChildItem $dest -Force | Where-Object Name -in $left | Remove-Item -Recurse 
 $r = Silent @('-Uninstall', '-InstallDir', $dest)
 Check 'uninstall removes an empty install folder' ($r.Code -eq 0 -and -not (Test-Path $dest))
 
+# The same by the installer in that folder (as the Start menu starts it): its own exe goes too.
+$r = Silent @('-InstallDir', $dest)
+$p = Start-Process $installedCopy '-Silent', '-Uninstall' -WorkingDirectory $dest -Wait -PassThru -WindowStyle Hidden
+$deadline = (Get-Date).AddSeconds(30)
+while ((Test-Path $dest) -and (Get-Date) -lt $deadline) { Start-Sleep 1 }
+Check 'the installed installer uninstalls itself' ($p.ExitCode -eq 0 -and -not (Test-Path $dest))
+
+# The Horizon launcher itself, on data folders of the test's own (about 2 GB, copied).
+$realLauncher = Join-Path $env:LOCALAPPDATA 'Programs\Horizon Launcher\horizon-launcher.exe'
+$base = (Get-Content (Join-Path $work 'HorizonVR-Installer\files\horizon-base.txt')).Trim()
+if ((Test-Path $realLauncher) -and (Test-Path (Join-Path $launcher "versions\$base"))) {
+    $env:HORIZON_LAUNCHER_HOME = Join-Path $work 'launcher'
+    $env:HORIZONVR_LAUNCHER = $realLauncher
+    foreach ($d in "versions\$base", 'minecraft', 'server-jars') {
+        robocopy (Join-Path $launcher $d) (Join-Path $env:HORIZON_LAUNCHER_HOME $d) /E /NFL /NDL /NJH /NJS /NP | Out-Null
+    }
+    function Launch { & $realLauncher instance launch horizon-vr --json | Out-String | ConvertFrom-Json }
+    function Instance { & $realLauncher instance list --json | Out-String | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object id -eq 'horizon-vr' }
+    function Imported { @(Get-ChildItem (Join-Path $env:HORIZON_LAUNCHER_HOME 'versions') -Filter 'imported-*') }
+    $r = Silent @('-InstallDir', $dest)
+    $i = Instance
+    if (-not $i) { $r.Out -split "`n" | Select-Object -Last 25 | Write-Host }
+    Check "install adds the launcher instance ($($i.version))" ($r.Code -eq 0 -and $r.Out -notmatch 'not set up' -and $i.version -like 'imported-*' -and
+        (Launch).env.HORIZON_VR -eq '1' -and (Launch).pre_launch -match 'HorizonVR-Installer' -and
+        (Test-Path (Join-Path $env:HORIZON_LAUNCHER_HOME "versions\$($i.version)\openxr_loader.dll")))
+    New-Item -ItemType Directory -Force $other | Out-Null
+    Copy-Item (Join-Path $dest 'research-lock.json'), (Join-Path $dest 'horizon-base.txt') $other
+    $r = Silent @('-Uninstall', '-InstallDir', $other)
+    Check 'uninstalling another folder keeps the instance' ($r.Code -eq 0 -and (Instance))
+    $r = Silent @('-Uninstall', '-InstallDir', $alone)
+    Check 'a refused uninstall keeps the instance' ($r.Code -eq 1 -and (Instance))
+    # The player's own variables and start command outlive an update. A file, as Windows
+    # PowerShell drops the quotes of a native program's arguments.
+    $set = Join-Path $work 'set.cmd'
+    Set-Content $set "@`"$realLauncher`" instance launch horizon-vr --env `"A=\`"b c\`"`" --pre-launch `"echo hi`"" -Encoding Default
+    & cmd /c "`"$set`"" | Out-Null
+    Remove-Item (Join-Path $dest 'version.txt')
+    $r = Silent @('-InstallDir', $dest)
+    $l = Launch
+    Check "reinstall keeps the instance's settings ($($l.env | ConvertTo-Json -Compress), $($l.pre_launch))" ($r.Code -eq 0 -and $l.env.A -eq 'b c' -and $l.env.HORIZON_VR -eq '1' -and $l.pre_launch -eq 'echo hi')
+    Check 'reinstall leaves one imported version' ((Imported).Count -eq 1)
+    $r = Silent @('-Uninstall', '-InstallDir', $dest)
+    Check 'uninstall removes the instance and its version' ($r.Code -eq 0 -and -not (Instance) -and -not (Imported))
+    Remove-Item Env:HORIZON_LAUNCHER_HOME
+} else { Write-Host "SKIP  the Horizon launcher checks ($base is not installed in it)" -ForegroundColor Yellow }
+
 Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
-Remove-Item Env:HORIZONVR_LAUNCHER, Env:HORIZONVR_RELEASES, Env:HORIZONVR_SHORTCUTS -ErrorAction SilentlyContinue
+Remove-Item Env:HORIZONVR_LAUNCHER, Env:HORIZON_HOME, Env:HORIZONVR_RELEASES, Env:HORIZONVR_SHORTCUTS -ErrorAction SilentlyContinue
 if ($failed) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'All checks passed' -ForegroundColor Green
 

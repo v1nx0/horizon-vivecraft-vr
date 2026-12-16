@@ -33,9 +33,11 @@ pub fn here() -> PathBuf {
     env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
 }
 
-/// The Horizon launcher's data folder. HORIZONVR_LAUNCHER_DATA points the tests elsewhere.
+/// The Horizon launcher's data folder (HORIZON_LAUNCHER_HOME moves it, for the launcher too).
+/// HORIZONVR_LAUNCHER_DATA points the tests elsewhere.
 fn launcher() -> PathBuf {
     env::var_os("HORIZONVR_LAUNCHER_DATA")
+        .or_else(|| env::var_os("HORIZON_LAUNCHER_HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| env_dir("APPDATA").join("horizon-launcher"))
 }
@@ -59,6 +61,11 @@ fn start_menu_link() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| env_dir("APPDATA").join(r"Microsoft\Windows\Start Menu\Programs"))
         .join("Horizon VR Installer.lnk")
+}
+
+/// The game's own data folder (HORIZON_HOME moves it, for the game too).
+fn game_data() -> PathBuf {
+    env::var_os("HORIZON_HOME").map(PathBuf::from).unwrap_or_else(|| env_dir("APPDATA").join("horizon"))
 }
 
 fn desktop_link() -> PathBuf {
@@ -262,7 +269,10 @@ pub fn download_resume(url: &str, part: &Path, say: Say) -> R<()> {
         && resp.header("Content-Range").is_some_and(|c| c.starts_with(&format!("bytes {have}-")));
     let start = if resumed { have } else { 0 };
     let total = resp.header("Content-Length").and_then(|l| l.parse::<u64>().ok()).map(|l| l + start);
+    // Nobody else writes it meanwhile: a second installer is refused.
+    use std::os::windows::fs::OpenOptionsExt;
     let mut f = fs::OpenOptions::new()
+        .share_mode(1)
         .create(true)
         .write(true)
         .append(resumed)
@@ -316,7 +326,7 @@ pub fn get_release(latest: &Latest, say: Say) -> R<PathBuf> {
         let _ = fs::remove_file(&part);
         return Err("The downloaded release did not match its checksum. Try again.".into());
     }
-    let work = env::temp_dir().join(format!("horizonvr-update-{}", std::process::id()));
+    let work = unzip_dir();
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     // `extract` keeps every entry inside `work` (it skips names that would leave it).
@@ -402,11 +412,13 @@ fn assert_closed(dest: &Path) -> R<()> {
 }
 
 /// What the installer puts in the install folder. Everything else there (saves, options.txt,
-/// screenshots, resource packs, mods) is the player's and stays. The last two are older installs'.
+/// screenshots, resource packs, mods) is the player's and stays. Two are older installs'. The ones
+/// `uninstall` knows an install by go last, so one that failed halfway can be tried again.
 const INSTALLED: &[&str] = &[
-    "horizon-client.exe", "horizon-prepare.exe", "openxr_loader.dll", "research-lock.json", "LICENSE.txt",
-    "Play Horizon VR.bat", "exporters", r"mods\horizon", r"crates\horizon-prepare", ".local", ".horizon-cache",
-    "version.txt", "horizon-base.txt", EXE, "HorizonVR-Installer.ps1", "Horizon VR Installer.bat",
+    "horizon-client.exe", "openxr_loader.dll", "LICENSE.txt", "exporters", r"mods\horizon",
+    r"crates\horizon-prepare", ".local", LOCAL_OLD, ".horizon-cache", "version.txt", EXE,
+    "HorizonVR-Installer.ps1", "Horizon VR Installer.bat", "horizon-prepare.exe", "Play Horizon VR.bat",
+    "research-lock.json", "horizon-base.txt",
 ];
 
 fn remove(path: &Path) -> R<()> {
@@ -421,7 +433,10 @@ fn is_empty_dir(p: &Path) -> bool {
 /// Removes Horizon VR: its files and the desktop shortcut, keeping the player's worlds and settings.
 pub fn uninstall(dest: &str, say: Say) -> R<()> {
     let dest = full_path(dest);
-    if !dest.join("horizon-client.exe").exists() || !dest.join("research-lock.json").exists() {
+    // Two of them: a broken install (the game file gone) can be removed too, another program's
+    // folder with one such name is not touched.
+    let signs = ["horizon-client.exe", "horizon-prepare.exe", "research-lock.json", "horizon-base.txt", "Play Horizon VR.bat"];
+    if signs.iter().filter(|n| dest.join(n).exists()).count() < 2 {
         // Files gone already (an older uninstall kept the launcher instance): remove just that.
         if remove_launcher_instance(&dest, say)? {
             say("Horizon VR is uninstalled.");
@@ -431,16 +446,20 @@ pub fn uninstall(dest: &str, say: Say) -> R<()> {
     }
     assert_closed(&dest)?;
     say(&format!("Removing Horizon VR from {}...", dest.display()));
-    // The running installer can't delete its own exe: Windows lets it be renamed, then it goes later.
+    // The Start menu shortcut runs the installer in this folder, which would hold it.
+    let _ = env::set_current_dir(env::temp_dir());
+    // The running installer can't delete its own exe: Windows lets it be moved, then it goes later.
     let me = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+    let old = unused_old(&dest);
+    let links = [desktop_link(), start_menu_link()].into_iter().filter(|l| link_is_for(l, &dest)).collect::<Vec<_>>();
     for name in INSTALLED {
         let path = dest.join(name);
         if !path.exists() {
             continue;
         }
         if me.is_some() && fs::canonicalize(&path).ok() == me {
-            let gone = env::temp_dir().join(format!("horizonvr-old-{}.exe", std::process::id()));
-            fs::rename(&path, gone).map_err(|e| format!("{}: {e}", path.display()))?;
+            let _ = fs::create_dir_all(&old);
+            fs::rename(&path, old.join(format!("{}.exe", std::process::id()))).map_err(|e| format!("{}: {e}", path.display()))?;
             continue;
         }
         remove(&path)?;
@@ -455,10 +474,16 @@ pub fn uninstall(dest: &str, say: Say) -> R<()> {
     if let Err(e) = remove_launcher_instance(&dest, say) {
         say(&format!("The Horizon launcher instance was not removed: {e}"));
     }
-    for link in [desktop_link(), start_menu_link()] {
+    for link in links {
         let _ = fs::remove_file(link);
     }
-    if is_empty_dir(&dest) {
+    remove_leftovers(&dest);
+    let held = leftovers(&dest);
+    let empty = fs::read_dir(&dest).is_ok_and(|d| d.count() == held.len());
+    for dir in &held {
+        remove_later(dir, Some(&dest));
+    }
+    if empty {
         let _ = fs::remove_dir(&dest);
         say("Horizon VR is uninstalled.");
     } else {
@@ -471,13 +496,29 @@ pub fn uninstall(dest: &str, say: Say) -> R<()> {
 pub fn repair(dest: &str, mc: &str, server: &str, say: Say) -> R<()> {
     let d = full_path(dest);
     assert_closed(&d)?;
-    let local = d.join(".local");
+    let (local, aside) = (d.join(".local"), d.join(LOCAL_OLD));
     if local.exists() {
         say("Removing the prepared game files...");
-        remove(&local)?;
+        if aside.exists() {
+            remove(&aside)?;
+        }
+        fs::rename(&local, &aside).map_err(|e| format!("{}: {e}", local.display()))?;
     }
-    install(dest, mc, server, say, None)
+    let r = install(dest, mc, server, say, None);
+    if aside.exists() {
+        if r.is_ok() {
+            let _ = fs::remove_dir_all(&aside);
+        } else {
+            // A repair that can't finish (no internet, no Minecraft) leaves the game playable.
+            let _ = fs::remove_dir_all(&local);
+            let _ = fs::rename(&aside, &local);
+        }
+    }
+    r
 }
+
+/// The prepared files while `repair` makes new ones.
+const LOCAL_OLD: &str = ".local-old";
 
 /// Updates an install to the latest release, the installer in it too. False when already latest.
 pub fn update(dest: &str, mc: &str, server: &str, say: Say) -> R<bool> {
@@ -497,12 +538,137 @@ pub fn update(dest: &str, mc: &str, server: &str, say: Say) -> R<bool> {
 fn copy_all(from: &Path, to: &Path) -> R<()> {
     if from.is_dir() {
         fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
-        for e in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+        for e in fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+            let e = e.map_err(|e| format!("{}: {e}", from.display()))?;
             copy_all(&e.path(), &to.join(e.file_name()))?;
         }
         Ok(())
     } else {
         fs::copy(from, to).map(drop).map_err(|e| format!("{}: {e}", to.display()))
+    }
+}
+
+/// In the install folder: the new files while they are copied, and the ones they replaced.
+const NEW_DIR: &str = ".horizonvr-new";
+const OLD_DIR: &str = ".horizonvr-old";
+
+/// What earlier installs left in `dest` of those.
+fn leftovers(dest: &Path) -> Vec<PathBuf> {
+    let ours = |p: &PathBuf| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(NEW_DIR) || n.starts_with(OLD_DIR))
+    };
+    fs::read_dir(dest).into_iter().flatten().flatten().map(|e| e.path()).filter(ours).collect()
+}
+
+fn remove_leftovers(dest: &Path) {
+    for dir in leftovers(dest) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// A new name each time: one from before may hold a running installer and be about to go.
+fn unused_old(dest: &Path) -> PathBuf {
+    (0..).map(|n| dest.join(format!("{OLD_DIR}-{n}"))).find(|p| !p.exists()).expect("endless")
+}
+
+/// What a release's files\ replaces in the install folder: each thing in it, but of `mods` and
+/// `crates` only what is inside, as the rest there is the player's.
+fn parts(files: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(files)? {
+        let name = PathBuf::from(e?.file_name());
+        if ["mods", "crates"].iter().any(|n| name.as_os_str() == *n) {
+            for e in fs::read_dir(files.join(&name))? {
+                out.push(name.join(e?.file_name()));
+            }
+        } else {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+/// Puts each of `new`'s `parts` into `dest`, moving what it replaces to `old`. All or nothing: after
+/// an error everything is back as it was. Moves stay on one drive, so the running installer's own
+/// exe moves too.
+fn swap_in(new: &Path, old: &Path, dest: &Path) -> R<()> {
+    let names = parts(new).map_err(|e| format!("{}: {e}", new.display()))?;
+    let mut done = Vec::new();
+    for name in &names {
+        let (from, to, aside) = (new.join(name), dest.join(name), old.join(name));
+        for p in [&to, &aside] {
+            let _ = fs::create_dir_all(p.parent().expect("in a folder"));
+        }
+        let had = to.exists();
+        let moved = if had { fs::rename(&to, &aside) } else { Ok(()) };
+        let r = moved.and_then(|()| {
+            fs::rename(&from, &to).inspect_err(|_| {
+                if had {
+                    let _ = fs::rename(&aside, &to);
+                }
+            })
+        });
+        if let Err(e) = r {
+            for (name, had) in done.into_iter().rev() {
+                let _ = fs::rename(dest.join(name), new.join(name));
+                if had {
+                    let _ = fs::rename(old.join(name), dest.join(name));
+                }
+            }
+            return Err(format!("{}: {e}. Nothing was changed.", to.display()));
+        }
+        done.push((name, had));
+    }
+    Ok(())
+}
+
+/// Deletes `dir` once this program, whose exe may be in it, has ended (for 20 minutes at most),
+/// then `parent` if that left it empty.
+fn remove_later(dir: &Path, parent: Option<&Path>) {
+    let d = dir.display();
+    let parent = parent.map(|p| format!(" & rmdir \"{}\"", p.display())).unwrap_or_default();
+    let _ = Command::new("cmd.exe")
+        .raw_arg(format!(
+            "/d /c \"for /l %i in (1,1,1200) do @if exist \"{d}\" (rmdir /s /q \"{d}\" & ping -n 2 127.0.0.1 >nul){parent}\""
+        ))
+        .current_dir(env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(NO_WINDOW)
+        .spawn();
+}
+
+/// Where this process unzips a release.
+fn unzip_dir() -> PathBuf {
+    env::temp_dir().join(format!("horizonvr-update-{}", std::process::id()))
+}
+
+/// Whether a shortcut is for the install in `dest`: it names a file there (as its icon).
+fn link_is_for(link: &Path, dest: &Path) -> bool {
+    let bytes = fs::read(link).unwrap_or_default();
+    let text = |from: usize| {
+        let wide: Vec<u16> = bytes.get(from..).unwrap_or_default().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&wide).to_lowercase()
+    };
+    let texts = [text(0), text(1)];
+    let long = fs::canonicalize(dest).unwrap_or_default().display().to_string();
+    [dest.display().to_string().as_str(), long.trim_start_matches(r"\\?\")]
+        .iter()
+        .filter(|d| !d.is_empty())
+        .any(|d| texts.iter().any(|t| t.contains(&format!(r"{}\", d.to_lowercase()))))
+}
+
+/// The desktop shortcut and the Start menu's. The game is installed without them too.
+fn add_shortcuts(dest: &Path, say: Say) {
+    let installer = dest.join(EXE);
+    for (link, target, icon) in [
+        (desktop_link(), dest.join("Play Horizon VR.bat"), dest.join("horizon-client.exe")),
+        (start_menu_link(), installer.clone(), installer),
+    ] {
+        if let Err(e) = shortcut(&link, &target, dest, &icon) {
+            say(&format!("The shortcut {} was not made: {e}", link.display()));
+        }
     }
 }
 
@@ -519,9 +685,22 @@ fn shortcut(link: &Path, target: &Path, dir: &Path, icon: &Path) -> R<()> {
 /// The whole install. `src`: the folder with the release's files\ (default: beside this program;
 /// the installer copy in an install folder has none, so it fetches the latest release).
 pub fn install(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBuf>) -> R<()> {
+    let r = install_from(dest, mc, server, say, src);
+    // A downloaded release's unzipped copy (over 200 MB).
+    let _ = fs::remove_dir_all(unzip_dir());
+    r
+}
+
+fn install_from(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBuf>) -> R<()> {
+    if dest.trim().trim_matches('"').trim().is_empty() {
+        return Err("Choose an install folder.".into());
+    }
     let dest = full_path(dest);
     let mc = full_path(mc);
     let mut server = server.trim().trim_matches('"').to_owned();
+    if !server.is_empty() {
+        server = full_path(&server).display().to_string();
+    }
     let h = here();
     let mut src = src.unwrap_or_else(|| h.clone());
     // Already installed (this version, game files prepared): nothing to copy or prepare again.
@@ -534,9 +713,10 @@ pub fn install(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBuf
             && dest.join(r".local\horizon-client\26.3").exists()
     }) {
         let has_instance = !launcher_exe().exists() || has_launcher_instance();
-        if !has_instance && let Err(e) = add_launcher_instance(&dest, say) {
+        if !has_instance && let Err(e) = add_launcher_instance(&dest, &mc, say) {
             say(&format!("The Horizon launcher instance was not set up: {e}"));
         }
+        add_shortcuts(&dest, say);
         say(&format!(
             "Horizon VR {want} is already installed in {}. (Use Repair to install it again.)",
             dest.display()
@@ -572,7 +752,7 @@ pub fn install(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBuf
         let want = fs::read_to_string(bf).unwrap_or_default();
         let base = resolve_base(want.trim(), &dest, say)?;
         say(&format!("Preparing Horizon {base} in the Horizon launcher (a few minutes)..."));
-        run(&launcher_exe(), &["prepare", "--version", &base], &existing(&dest), say);
+        run(&launcher_exe(), &["prepare", "--version", &base, "--minecraft", &mc.display().to_string()], &existing(&dest), say);
         server = find_server_jar();
     }
     if server.is_empty() || !is_server_jar(Path::new(&server)) {
@@ -582,25 +762,35 @@ pub fn install(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBuf
 
     say(&format!("Copying Horizon VR to {}...", dest.display()));
     fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    // Replace what an earlier install shipped, so no file a newer version dropped stays behind;
-    // .local (the prepared game files) is kept. Older installs' PowerShell installer goes.
+    let files = src.join("files");
+    if let (Ok(d), Ok(f)) = (fs::canonicalize(&dest), fs::canonicalize(&files))
+        && d.starts_with(f)
+    {
+        return Err("That folder holds the installer's own files. Choose another install folder.".into());
+    }
+    // All copied beside the old files first: a full disk or a locked file leaves the old install
+    // as it was. Whole folders are replaced, so no file a newer version dropped stays behind;
+    // .local (the prepared game files) is kept.
+    remove_leftovers(&dest);
+    let (new, old) = (dest.join(NEW_DIR), unused_old(&dest));
+    let copied = fs::create_dir_all(&old)
+        .map_err(|e| format!("{}: {e}", old.display()))
+        .and_then(|()| copy_all(&files, &new))
+        // It goes in last: without it the install counts as unfinished.
+        .and_then(|()| if new.join("version.txt").exists() { remove(&new.join("version.txt")) } else { Ok(()) })
+        .and_then(|()| swap_in(&new, &old, &dest));
+    let _ = fs::remove_dir_all(&new);
+    if let Err(e) = copied {
+        let _ = fs::remove_dir_all(&old);
+        return Err(e);
+    }
+    let _ = fs::remove_file(dest.join("version.txt"));
+    if fs::remove_dir_all(&old).is_err() {
+        remove_later(&old, None);
+    }
+    // Older installs' PowerShell installer goes.
     for old in ["HorizonVR-Installer.ps1", "Horizon VR Installer.bat"] {
         let _ = fs::remove_file(dest.join(old));
-    }
-    let me = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
-    for e in fs::read_dir(src.join("files")).map_err(|e| e.to_string())?.flatten() {
-        let old = dest.join(e.file_name());
-        if old.exists() {
-            // The installer running from this folder: moved aside (Windows allows that), then replaced.
-            if me.is_some() && fs::canonicalize(&old).ok() == me {
-                let aside = env::temp_dir().join(format!("horizonvr-old-{}.exe", std::process::id()));
-                let _ = fs::remove_file(&aside);
-                fs::rename(&old, aside).map_err(|e| format!("{}: {e}", old.display()))?;
-            } else {
-                remove(&old)?;
-            }
-        }
-        copy_all(&e.path(), &old)?;
     }
     // A release made before the installer shipped in files\: its exe beside files\.
     if !dest.join(EXE).exists() && src.join(EXE).exists() {
@@ -633,10 +823,11 @@ pub fn install(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBuf
         say("Sounds were not copied; the game runs without them.");
     }
 
-    let icon = dest.join("horizon-client.exe");
-    shortcut(&desktop_link(), &dest.join("Play Horizon VR.bat"), &dest, &icon)?;
-    shortcut(&start_menu_link(), &dest.join(EXE), &dest, &dest.join(EXE))?;
-    if let Err(e) = add_launcher_instance(&dest, say) {
+    if files.join("version.txt").exists() {
+        copy_all(&files.join("version.txt"), &dest.join("version.txt"))?;
+    }
+    add_shortcuts(&dest, say);
+    if let Err(e) = add_launcher_instance(&dest, &mc, say) {
         say(&format!("The Horizon launcher instance was not set up: {e}"));
     }
     say("Done. Start SteamVR, then open \"Horizon VR\" on your desktop (or the Horizon VR instance in the Horizon launcher).");
@@ -709,7 +900,7 @@ fn selected_version() -> Option<String> {
 
 /// A "Horizon VR" instance in the Horizon launcher: the game imported (`import-build`) on the
 /// launcher version it was built on (horizon-base.txt), so it plays with the launcher's account.
-fn add_launcher_instance(dest: &Path, say: Say) -> R<()> {
+fn add_launcher_instance(dest: &Path, mc: &Path, say: Say) -> R<()> {
     let hz_exe = launcher_exe();
     let base = dest.join("horizon-base.txt");
     if !hz_exe.exists() || !base.exists() {
@@ -730,18 +921,27 @@ fn add_launcher_instance(dest: &Path, say: Say) -> R<()> {
         new = selected_version().filter(|v| v.starts_with("imported-")).ok_or("the imported version was not found.")?;
         let vdir = launcher().join("versions").join(&new);
         fs::copy(dest.join("openxr_loader.dll"), vdir.join("openxr_loader.dll")).map_err(|e| e.to_string())?;
-        hz(&["prepare", "--version", &new], "Preparing the game files")?;
+        // From the Minecraft chosen here: the launcher's own pick may be incomplete.
+        if let Err(e) = hz(&["prepare", "--version", &new, "--minecraft", &mc.display().to_string()], "Preparing the game files") {
+            say(&format!("{e} The launcher does it at the first start instead."));
+        }
         match launcher_instance() {
             Some(mine) => old = mine["version"].as_str().map(str::to_owned),
             None => hz(&["instance", "create", "Horizon VR"], "Making the instance")?,
         }
         hz(&["instance", "version", "horizon-vr", &new], "Choosing the version")?;
-        hz(&["instance", "launch", "horizon-vr", "--env", "HORIZON_VR=1"], "Turning VR on")?;
+        // The player's own variables and start command stay.
+        let launch = launcher_json(&["instance", "launch", "horizon-vr", "--json"]).unwrap_or_default();
+        if let Some(env) = vr_env(&launch["env"]) {
+            hz(&["instance", "launch", "horizon-vr", "--env", &env], "Turning VR on")?;
+        }
         // Before each start: the update question (`--check`), as the desktop shortcut asks it.
         // `if exist`: once uninstalled, the instance still starts.
         let me = dest.join(EXE).display().to_string();
         let check = format!("if exist \"{me}\" \"{me}\" --check --from-launcher");
-        hz(&["instance", "launch", "horizon-vr", "--pre-launch", &check], "Adding the update check")?;
+        if launch["pre_launch"].as_str().is_none_or(|p| p.is_empty() || p.contains(EXE)) {
+            hz(&["instance", "launch", "horizon-vr", "--pre-launch", &check], "Adding the update check")?;
+        }
         run(&hz_exe, &["instance", "icon", "horizon-vr", "ender_eye"], dest, say);
         Ok(())
     })();
@@ -764,12 +964,36 @@ fn add_launcher_instance(dest: &Path, say: Say) -> R<()> {
             }
         }
     }
+    if result.is_err() && new.starts_with("imported-") && launcher_instance().is_none_or(|i| i["version"] != new.as_str()) {
+        // Nothing plays it, and it takes about 1 GB.
+        run(&hz_exe, &["remove", &new], dest, say);
+    }
     result?;
     // The version an update replaced; nothing else plays it.
     if let Some(old) = old.filter(|o| o.starts_with("imported-") && *o != new) {
         run(&hz_exe, &["remove", &old], dest, say);
     }
     Ok(())
+}
+
+/// The instance's variables with VR on, for `--env` (which sets them all); none when it is on.
+fn vr_env(now: &Value) -> Option<String> {
+    let now = now.as_object().cloned().unwrap_or_default();
+    if now.get("HORIZON_VR").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let others = now.iter().filter(|(k, _)| *k != "HORIZON_VR");
+    // Read as a shell's words: quotes and backslashes need escaping.
+    let quoted = |v: &Value| v.as_str().unwrap_or_default().replace('\\', r"\\").replace('"', r#"\""#);
+    let mut all: Vec<_> = others.map(|(k, v)| format!("{k}=\"{}\"", quoted(v))).collect();
+    all.push("HORIZON_VR=1".into());
+    Some(all.join(" "))
+}
+
+/// The installer the instance's update check runs: the install it belongs to.
+fn instance_installer() -> Option<PathBuf> {
+    let launch = launcher_json(&["instance", "launch", "horizon-vr", "--json"])?;
+    launch["pre_launch"].as_str()?.split('"').find(|p| p.ends_with(EXE)).map(PathBuf::from)
 }
 
 /// Takes the Horizon VR instance out of the launcher (its folder goes to the Trash, worlds
@@ -780,6 +1004,10 @@ fn remove_launcher_instance(dest: &Path, say: Say) -> R<bool> {
         return Ok(false);
     }
     let Some(mine) = launcher_instance() else { return Ok(false) };
+    // Another folder's install, still there, plays it.
+    if instance_installer().is_some_and(|i| i.exists() && fs::canonicalize(&i).ok() != fs::canonicalize(dest.join(EXE)).ok()) {
+        return Ok(false);
+    }
     say("Removing the Horizon VR instance from the Horizon launcher...");
     let dir = existing(dest);
     if run(&hz, &["instance", "delete", "horizon-vr"], &dir, say) != 0 {
@@ -800,7 +1028,7 @@ pub fn set_immersive(dest: &str, on: bool, say: Say) -> R<()> {
         return Err("Install Horizon VR first.".into());
     }
     let mut dirs = vec![dest];
-    let instance = env_dir("APPDATA").join(r"horizon\instances\horizon-vr");
+    let instance = game_data().join(r"instances\horizon-vr");
     if launcher_exe().exists() && instance.is_dir() {
         dirs.push(instance);
     }
@@ -826,7 +1054,7 @@ pub fn set_immersive(dest: &str, on: bool, say: Say) -> R<()> {
 /// Before each start: Horizon's Zoom mod into the VR instance (its own game folder has none),
 /// from the player's main Horizon folder, on (`mod.zoom`) unless they turned it off.
 fn copy_zoom() {
-    let hz_home = env_dir("APPDATA").join("horizon");
+    let hz_home = game_data();
     let vr = hz_home.join(r"instances\horizon-vr");
     let zoom = hz_home.join(r"horizon-native-mods\zoom.hnmod");
     let mods = vr.join("horizon-native-mods");
@@ -1063,6 +1291,82 @@ mod tests {
         assert_eq!(fs::read(&part).unwrap(), body, "restarted");
         // A wrong .part (not a prefix) is caught by the checksum, not here: the hash differs.
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swapping_files_in_is_all_or_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let work = env::temp_dir().join(format!("horizonvr-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let (new, old) = (work.join(NEW_DIR), work.join(OLD_DIR));
+        for d in [new.join("dir"), old.clone(), work.join("dir")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let write = |p: PathBuf, t: &str| fs::write(p, t).unwrap();
+        // The player's own mod beside the one the release ships.
+        fs::create_dir_all(work.join(r"mods\horizon")).unwrap();
+        fs::create_dir_all(new.join(r"mods\horizon")).unwrap();
+        write(work.join(r"mods\mine.jar"), "mine");
+        write(new.join(r"mods\horizon\h"), "h");
+        for (f, t) in [("a", "old a"), (r"dir\x", "old x"), ("z", "old z")] {
+            write(work.join(f), t);
+        }
+        for (f, t) in [("a", "new a"), ("b", "new b"), (r"dir\y", "new y"), ("z", "new z")] {
+            write(new.join(f), t);
+        }
+        let read = |f: &str| fs::read_to_string(work.join(f)).unwrap_or_default();
+        // Another program holds one file: nothing changes.
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(work.join("z")).unwrap();
+        assert!(swap_in(&new, &old, &work).is_err());
+        assert_eq!([read("a"), read("b"), read(r"dir\x"), read(r"dir\y"), read("z")], ["old a", "", "old x", "", "old z"]);
+        drop(held);
+        swap_in(&new, &old, &work).unwrap();
+        assert_eq!([read("a"), read("b"), read(r"dir\x"), read(r"dir\y"), read("z")], ["new a", "new b", "", "new y", "new z"]);
+        assert_eq!([read(r"mods\mine.jar"), read(r"mods\horizon\h")], ["mine", "h"]);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn shortcuts_are_told_apart() {
+        // Letters outside the PC's own code page too.
+        let work = env::temp_dir().join(format!("horizonvr-link-\u{5d0}\u{448}-{}", std::process::id()));
+        let (a, b) = (work.join("Horizon"), work.join("Horizon VR"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("x.bat"), "").unwrap();
+        let link = work.join("l.lnk");
+        shortcut(&link, &b.join("x.bat"), &b, &b.join("x.bat")).unwrap();
+        assert!(link_is_for(&link, &b) && !link_is_for(&link, &a) && !link_is_for(&work.join("none.lnk"), &b));
+        // Windows itself finds the target.
+        let script = "$l = (New-Object -ComObject Shell.Application).NameSpace($env:D).ParseName('l.lnk').GetLink; $l.Path; exit [int]!(Test-Path -LiteralPath $l.Path)";
+        let code = Command::new("powershell.exe").args(["-NoProfile", "-Command", script]).env("D", &work).status().unwrap();
+        assert!(code.success());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn vr_is_added_to_the_players_variables() {
+        let env = |s: &str| vr_env(&serde_json::from_str(s).unwrap());
+        let want = r#"A="C:\\b \"c" HORIZON_VR=1"#;
+        assert_eq!(env(r#"{"A":"C:\\b \"c","HORIZON_VR":"0"}"#).as_deref(), Some(want));
+        assert_eq!(env("null").as_deref(), Some("HORIZON_VR=1"));
+        assert_eq!(env(r#"{"HORIZON_VR":"1"}"#), None);
+    }
+
+    #[test]
+    fn a_folder_goes_once_nothing_holds_it() {
+        let work = env::temp_dir().join(format!("horizonvr later & {}", std::process::id()));
+        let dir = work.join(OLD_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "x").unwrap();
+        remove_later(&dir, Some(&work));
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            if !work.exists() {
+                return;
+            }
+        }
+        panic!("{} is still there", work.display());
     }
 
     /// One test: the env vars it sets are the whole process's.

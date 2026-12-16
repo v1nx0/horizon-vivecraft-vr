@@ -19,12 +19,20 @@ const WM_DONE: u32 = WM_APP + 2;
 const WM_STATUS: u32 = WM_APP + 3;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
+const EM_SETLIMITTEXT: u32 = 0x00C5;
 
 struct Ui {
     status: HWND,
     boxes: [HWND; 3],
     log: HWND,
     buttons: [HWND; 5],
+}
+
+/// An action is running: its buttons are off and the window stays open.
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn busy() -> bool {
+    BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static mut UI: Option<Ui> = None;
@@ -88,6 +96,7 @@ fn child(parent: HWND, class: &str, text: &str, style: u32, ex: u32, x: i32, y: 
 }
 
 fn enable_buttons(on: bool) {
+    BUSY.store(!on, std::sync::atomic::Ordering::Relaxed);
     for b in ui().buttons {
         // SAFETY: a window of ours.
         unsafe { EnableWindow(b, on as i32) };
@@ -186,6 +195,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                         };
                         if let Some(p) = picked {
                             set_text(tb, &p.display().to_string());
+                            if row == 0 {
+                                refresh_status(hwnd);
+                            }
                         }
                     }
                     _ => {}
@@ -210,7 +222,14 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_STATUS => {
                 let (text, update) = *Box::from_raw(l as *mut (String, bool));
                 set_text(ui().status, &text);
-                EnableWindow(ui().buttons[1], update as i32);
+                // A late answer doesn't turn it on under a running install.
+                EnableWindow(ui().buttons[1], (update && !busy()) as i32);
+                0
+            }
+            // Closing now would leave half an install behind.
+            WM_CLOSE if busy() => {
+                let text = "Horizon VR is still being installed or removed. Wait until it is done.";
+                MessageBoxW(hwnd, wide(text).as_ptr(), wide("Horizon VR Installer").as_ptr(), MB_OK);
                 0
             }
             WM_DESTROY => {
@@ -289,6 +308,8 @@ pub fn run(install_dir: String) {
             150,
             0,
         );
+        // No limit: past the default 30,000 characters the log would stop.
+        SendMessageW(log, EM_SETLIMITTEXT, 0, 0);
         let button = |text, x, w, id, def: bool| {
             let s = WS_TABSTOP | if def { BS_DEFPUSHBUTTON as u32 } else { 0 };
             child(hwnd, "BUTTON", text, s, 0, x, y + 160, w, 30, id)
