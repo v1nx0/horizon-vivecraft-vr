@@ -37,6 +37,16 @@ Something broke? Open it and click **Repair**: it reinstalls the game and prepar
 Minecraft files again. **Uninstall** removes Horizon VR and its shortcut, and keeps your worlds and
 settings.
 
+## New in v0.5.0
+
+- Built on Horizon nightly-2026-12-06.
+- Fixed: the game opening flat instead of in the headset when Windows' OpenXR runtime is Meta's.
+  It now uses SteamVR.
+- Fixed: crash at the first headset frame.
+- Fixed: crash when turning on Visor Mode.
+- Fixed: two crosshairs and two hotbar wheels in Visor Mode. Two-Handed is now off by default, and
+  its switch works (Pause menu > Visor settings > World, in your own worlds).
+
 ## Features
 
 - Roomscale head and hand tracking, snap turn, teleport, and menus shown in front of you.
@@ -94,3 +104,6 @@ Solana:
 ```
 HMmUu1qFiWqfHiW5DMvUix5Ai9THvnC6VRwYLRM8zbbs
 ```
+
+[![Bitcoin](https://img.shields.io/badge/Bitcoin-donate-F7931A?logo=bitcoin&logoColor=white)](#donate)
+[![Solana](https://img.shields.io/badge/Solana-donate-9945FF?logo=solana&logoColor=white)](#donate)
