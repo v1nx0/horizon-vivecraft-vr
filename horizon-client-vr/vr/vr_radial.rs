@@ -100,7 +100,9 @@ impl Game<'_> {
         if let Some(slot) = radial(|r| r.restore.take()) {
             self.hotbar_presses.push(slot);
         }
+        // Visor has no radial menu: its B jumps.
         let down = horizon_vr::pad().is_some_and(|p| p.east)
+            && !super::vr_settings::vr_settings().visor
             && self.screen == Screen::Playing
             && !horizon_vr::gui_open();
         let was = radial(|r| std::mem::replace(&mut r.held, down));

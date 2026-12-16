@@ -4,6 +4,7 @@
 //! (`FirstPersonHandsAndItemsRendererVRMixin.vrPlayerArm`) and the held item's transforms
 //! (`VivecraftItemRendering.applyFirstPersonItemTransforms`).
 use super::Game;
+use horizon_core::nbt::Tag;
 use glam::{Mat4, Quat, Vec3};
 
 /// One hand's pose for drawing: the controller (`getController(c)`, its aim) relative to `eye`,
@@ -275,11 +276,7 @@ impl Game<'_> {
     }
 
     fn vr_stack_for(&self, main_hand: bool) -> Option<horizon_client::items::ItemStack> {
-        if main_hand {
-            self.held().cloned()
-        } else {
-            self.offhand.clone()
-        }
+        self.vr_hand_stack(usize::from(!main_hand))
     }
 }
 
@@ -384,9 +381,12 @@ pub(super) struct VisorTrident {
     pub spinning: bool,
     pub tick: f32,
     pub partial: f32,
+    /// This player's own: the riptide spin buzzes the hand.
+    pub own: bool,
 }
 
-pub(super) fn visor_item_transform(kind: VisorKind, main_hand: bool, aim_to_grip: Quat, use_left: Option<f32>, using_for: f32, t: VisorTrident, spear: (f32, f32, f32)) -> Mat4 {
+/// `VRItemPoseDefault.applyPose` alone, at the hand's anchor.
+pub(super) fn visor_item_pose(kind: VisorKind, main_hand: bool, aim_to_grip: Quat, use_left: Option<f32>, using_for: f32, t: VisorTrident, spear: (f32, f32, f32)) -> Mat4 {
     let d = if main_hand { 1.0 } else { -1.0 };
     let (mut scale, mut pre_yaw, mut pre_pitch) = (0.8f32, 0.0f32, 0.0f32);
     let (mut tx, mut ty, mut tz) = (0.0f32, 0.0f32, 0.0f32);
@@ -440,7 +440,7 @@ pub(super) fn visor_item_transform(kind: VisorKind, main_hand: bool, aim_to_grip
                         if t.riptide > 0.0 && t.wet {
                             pitch = -spin * 10.0 * t.riptide;
                         }
-                        if t.tick as i64 % 2 == 0 {
+                        if t.own && t.tick as i64 % 2 == 0 {
                             horizon_vr::haptic(if main_hand { 0 } else { 1 }, 200); // HapticFeedback.RIPTIDE_SPIN
                         }
                         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) as f32;
@@ -477,6 +477,13 @@ pub(super) fn visor_item_transform(kind: VisorKind, main_hand: bool, aim_to_grip
     if !aim_locked {
         rotation *= aim_to_grip;
     }
+    Mat4::from_quat(ry(pre_pitch) * rx(pre_yaw))
+        * Mat4::from_translation(Vec3::new(tx, ty, tz))
+        * Mat4::from_quat(rotation)
+        * Mat4::from_scale(Vec3::splat(scale))
+}
+
+pub(super) fn visor_item_transform(kind: VisorKind, main_hand: bool, aim_to_grip: Quat, use_left: Option<f32>, using_for: f32, t: VisorTrident, spear: (f32, f32, f32)) -> Mat4 {
     // renderWorldArmWithItem's anchor: entity scale, controller to model (twice) and the grip.
     // `playerModelArmsScale` (0.5) about the grip, as ItemInHandLayerMixin anchors it.
     const ARMS: f32 = 0.5;
@@ -489,11 +496,7 @@ pub(super) fn visor_item_transform(kind: VisorKind, main_hand: bool, aim_to_grip
         * Mat4::from_translation(Vec3::new(0.0, -GRIP_Y, 0.0))
         * Mat4::from_quat(rx(-90.0) * ry(180.0))
         * Mat4::from_translation(Vec3::new(0.0, 0.125, 0.625));
-    anchor
-        * Mat4::from_quat(ry(pre_pitch) * rx(pre_yaw))
-        * Mat4::from_translation(Vec3::new(tx, ty, tz))
-        * Mat4::from_quat(rotation)
-        * Mat4::from_scale(Vec3::splat(scale))
+    anchor * visor_item_pose(kind, main_hand, aim_to_grip, use_left, using_for, t, spear)
 }
 
 /// Visor's `applySwingPose`: an attack tips the hand forward about a point 0.2 behind it, a
@@ -533,7 +536,7 @@ impl Game<'_> {
     /// Visor's GUI hands (`VRHandRenderer.renderGuiHand`): while a screen is open each tracked
     /// hand is a dark box 0.18 long along the controller, dimmed by the light at the head.
     pub(crate) fn vr_visor_gui_hands_geometry(&self, camera: [f64; 3], out: &mut Vec<super::Vertex>) {
-        if !super::vr_settings::vr_settings().visor || !self.visor_gui_hands() {
+        if !super::vr_settings::vr_settings().visor {
             return;
         }
         let (Some(hands), Some(eye)) = (self.vr_hands(), self.eye_position()) else { return };
@@ -542,7 +545,8 @@ impl Game<'_> {
         let g = (64.0 * self.visor_local_light(eye)).floor() as u32;
         let color = 0xFF00_0000 | g << 16 | g << 8 | g;
         let d = Vec3::new((eye[0] - camera[0]) as f32, (eye[1] - camera[1]) as f32, (eye[2] - camera[2]) as f32);
-        for vh in hands.into_iter().flatten() {
+        for (hand, vh) in hands.into_iter().enumerate() {
+            let Some(vh) = vh.filter(|_| self.visor_gui_hand(hand)) else { continue };
             let p = |x: f32, y: f32, z: f32| (vh.to_world.transform_point3(Vec3::new(x, y, z)) + d).to_array();
             let (x, y, z) = (0.02, 0.0125, -0.18);
             ordinary_box(out, [p(-x, -y, 0.0), p(x, -y, 0.0), p(x, y, 0.0), p(-x, y, 0.0), p(-x, -y, z), p(x, -y, z), p(x, y, z), p(-x, y, z)], color, uv);
@@ -561,34 +565,38 @@ impl Game<'_> {
         if !super::vr_settings::vr_settings().visor {
             return;
         }
-        // shortcut: the menu panel only, not Visor's other overlays (hotbar wheel, camera).
-        let (Some(hit), Some(aim), Some(eye)) =
-            (horizon_vr::gui_cursor_point(), horizon_vr::poses().and_then(|p| p.aim[0]), self.eye_position())
-        else {
+        let (Some(poses), Some(eye), Some(room)) = (horizon_vr::poses(), self.eye_position(), horizon_vr::render_room()) else {
             return;
         };
         let Some(white) = self.gui.atlas.sprites.get("horizon/white").copied() else { return };
         let uv = [(white.u0 + white.u1) / 2.0, (white.v0 + white.v1) / 2.0];
-        let length = aim.translation().distance(hit);
-        if length <= 0.0 {
-            return;
-        }
         let lit = self.visor_local_light(eye);
         let c = (228.0 * lit).floor() as u32;
         let color = 0xFF00_0000 | c << 16 | c << 8 | c;
-        let Some(room) = horizon_vr::render_room() else { return };
-        let (h, z) = (0.0016, -length);
-        let rot = aim.rotation();
-        let p = |x: f32, y: f32, z: f32| {
-            let w = room.to_world(aim.translation() + rot * Vec3::new(x, y, z));
-            [(w[0] - camera[0]) as f32, (w[1] - camera[1]) as f32, (w[2] - camera[2]) as f32]
-        };
-        ordinary_box(out, [p(-h, -h, 0.0), p(h, -h, 0.0), p(h, h, 0.0), p(-h, h, 0.0), p(-h, -h, z), p(h, -h, z), p(h, h, z), p(-h, h, z)], color, uv);
+        // `VRCursorHandlerImpl`: the cursor hand's line, and the other's while a two-cursor overlay (the keyboard) is focused.
+        let two = horizon_vr::two_handed_cursor();
+        for hand in (0..2).filter(|&h| two || h == horizon_vr::cursor_hand()) {
+            let (Some((_, length)), Some(aim)) = (horizon_vr::cursor_focus(hand), poses.aim[hand]) else { continue };
+            if length <= 0.0 {
+                continue;
+            }
+            let (h, z) = (0.0016, -length);
+            let rot = aim.rotation();
+            let p = |x: f32, y: f32, z: f32| {
+                let w = room.to_world(aim.translation() + rot * Vec3::new(x, y, z));
+                [(w[0] - camera[0]) as f32, (w[1] - camera[1]) as f32, (w[2] - camera[2]) as f32]
+            };
+            ordinary_box(out, [p(-h, -h, 0.0), p(h, -h, 0.0), p(h, h, 0.0), p(-h, h, 0.0), p(-h, -h, z), p(h, -h, z), p(h, h, z), p(-h, h, z)], color, uv);
+        }
     }
 
-    /// `DecorationRendererImpl`'s GUI hand: a screen is up (no world hands) or the player spectates.
-    pub(crate) fn visor_gui_hands(&self) -> bool {
-        self.screen != super::Screen::Playing || self.spectator()
+    /// `DecorationRendererImpl`'s GUI hand: a screen is up (no world hands), the player spectates,
+    /// or the hand (0 main, 1 offhand) has a cursor on an overlay.
+    pub(crate) fn visor_gui_hand(&self, hand: usize) -> bool {
+        self.screen != super::Screen::Playing
+            || self.spectator()
+            || (horizon_vr::cursor_focus(hand).is_some()
+                && (horizon_vr::cursor_hand() == hand || horizon_vr::two_handed_cursor()))
     }
 }
 
@@ -602,7 +610,7 @@ mod visor_tests {
         assert_eq!(visor_kind("minecraft:red_bed", false, false, true, false), VisorKind::Bed);
         assert_eq!(visor_kind("minecraft:torch", false, false, true, true), VisorKind::Torch);
         assert_eq!(visor_swing(0.0, false), Mat4::IDENTITY);
-        assert!(visor_item_transform(VisorKind::Sword, true, Quat::IDENTITY, None, 0.0, VisorTrident { riptide: 0.0, wet: false, spinning: false, tick: 0.0, partial: 0.0 }, (0.0, 0.0, 0.0)).is_finite());
+        assert!(visor_item_transform(VisorKind::Sword, true, Quat::IDENTITY, None, 0.0, VisorTrident { riptide: 0.0, wet: false, spinning: false, tick: 0.0, partial: 0.0, own: false }, (0.0, 0.0, 0.0)).is_finite());
     }
 }
 
@@ -664,4 +672,294 @@ impl Game<'_> {
         let uv = horizon_client::gfx::lightning::white_uv(&self.gui.atlas.font.white());
         super::vr_teleport::turned_box(out, c, Quat::IDENTITY, half, u32::from_le_bytes([0, 0, 0, 64]), uv);
     }
+
+    /// Visor's `GameEffectOnFire`: four `FIRE_1` quads 0.3 from the headset, turned with the
+    /// body, from the headset down by the head pivot's height above the feet, alpha 0.9.
+    pub(crate) fn vr_visor_fire_geometry(&self, camera: [f64; 3], out: &mut Vec<super::Vertex>) {
+        const HALF: f32 = 0.3;
+        if !super::vr_settings::vr_settings().visor {
+            return;
+        }
+        let Some(p) = self.player.as_ref() else { return };
+        // `isOnFire` (first person, not a spectator).
+        // shortcut: a mod cancelling the fire overlay does not hide the ring, add when mods need it.
+        if p.spectator || p.fire_ticks <= 0 {
+            return;
+        }
+        let (Some(poses), Some(room)) = (horizon_vr::poses(), horizon_vr::render_room()) else { return };
+        let Some(r) = self.gui.atlas.sprites.get("block/fire_1").copied() else { return };
+        let data = super::vr_player::VrData { poses, room };
+        let t = self.clock.fraction();
+        let feet = p.old_position.y + (p.position.y - p.old_position.y) * t;
+        let hmd = data.hmd_pos();
+        let height = (data.head_pivot()[1] - feet) as f32;
+        let c = Vec3::new((hmd[0] - camera[0]) as f32, (hmd[1] - camera[1]) as f32, (hmd[2] - camera[2]) as f32);
+        // `getBodyYaw`: the headset's.
+        let yaw = super::vr_player::yaw_of(data.hmd_dir()).to_radians();
+        for i in 0..4 {
+            let q = Quat::from_rotation_y(i as f32 * std::f32::consts::FRAC_PI_2 - yaw);
+            for (d, uv) in [
+                (Vec3::new(-HALF, 0.0, -HALF), [r.u1, r.v1]),
+                (Vec3::new(HALF, 0.0, -HALF), [r.u0, r.v1]),
+                (Vec3::new(HALF, height, -HALF), [r.u0, r.v0]),
+                (Vec3::new(-HALF, height, -HALF), [r.u1, r.v0]),
+            ] {
+                out.push(super::Vertex {
+                    pos: (c + q * (d - Vec3::new(0.0, height, 0.0))).to_array(),
+                    uv,
+                    layer: u32::from(horizon_client::mesher::INCANDESCENT) << 16,
+                    color: u32::from_le_bytes([255, 255, 255, 230]),
+                    light: 240 | 240 << 8,
+                    normal: [0; 4],
+                    glint_uv: [0.0; 2],
+                });
+            }
+        }
+    }
+}
+
+/// `GameEffectPumpkin.opacity` and when it was last stepped.
+static PUMPKIN: std::sync::Mutex<(f32, Option<std::time::Instant>)> = std::sync::Mutex::new((0.0, None));
+
+impl Game<'_> {
+    /// `GameEffectPumpkin.isMasked`: a carved pumpkin worn, the effect on, not a spectator.
+    fn visor_pumpkin_masked(&self) -> bool {
+        super::vr_settings::vr_settings().pumpkin_effect
+            && self.player.as_ref().is_some_and(|p| !p.spectator)
+            && self.armor[0].as_ref().is_some_and(|s| {
+                // `McVersionUtils.customModelData` is 0: a retextured pumpkin is another hat.
+                let model = match s.data().and_then(|d| d.other("minecraft:custom_model_data")?.get("floats")) {
+                    Some(Tag::List(v)) => match v.first() {
+                        Some(Tag::Float(f)) => f32::from_bits(*f) as i32,
+                        Some(Tag::Double(d)) => f64::from_bits(*d) as i32,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                &*s.item == "minecraft:carved_pumpkin" && model == 0
+            })
+    }
+
+    /// `GameEffectPumpkin.render`: `misc/pumpkinblur` on a quad 0.24 m before the face, its
+    /// edges held out to six times the face (the texture clamped), fading in and out.
+    pub(crate) fn vr_visor_pumpkin_geometry(&self, camera: [f64; 3], out: &mut Vec<super::Vertex>) {
+        const FACE_DISTANCE: f32 = 0.24;
+        const FACE_RADIUS: f32 = 0.24;
+        const EYE_LINE: f32 = 0.34;
+        const BORDER_SCALE: f32 = 6.0;
+        const FADE_SPEED: f32 = 0.5;
+        if !super::vr_settings::vr_settings().visor {
+            return;
+        }
+        let opacity = {
+            let mut st = PUMPKIN.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let ticks = st.1.map_or(0.0, |t| (now - t).as_secs_f32() * 20.0);
+            st.1 = Some(now);
+            let target = if self.visor_pumpkin_masked() { 1.0 } else { 0.0 };
+            st.0 += ((ticks * FADE_SPEED).min(1.0)) * (target - st.0);
+            if (target - st.0).abs() < 0.01 {
+                st.0 = target;
+            }
+            st.0
+        };
+        if opacity <= 0.0 {
+            return;
+        }
+        let (Some(poses), Some(room)) = (horizon_vr::poses(), horizon_vr::render_room()) else { return };
+        let Some(r) = self.gui.atlas.sprites.get("misc/pumpkinblur").copied() else { return };
+        let data = super::vr_player::VrData { poses, room };
+        let scale = data.room.scale;
+        let hmd = data.hmd_pos();
+        let c = Vec3::new((hmd[0] - camera[0]) as f32, (hmd[1] - camera[1]) as f32, (hmd[2] - camera[2]) as f32);
+        let rot = data.room.turn() * data.poses.hmd.rotation();
+        let centre = Vec3::new(0.0, -EYE_LINE * FACE_RADIUS * scale, -FACE_DISTANCE * scale);
+        let face = FACE_RADIUS * scale;
+        let outer = face * BORDER_SCALE;
+        // A 3 x 3 grid: the face in the middle, its edge texels stretched outward (clamp).
+        let xs = [-outer, -face, face, outer];
+        let us = [r.u0, r.u0, r.u1, r.u1];
+        let ys = [-outer, -face, face, outer];
+        let vs = [r.v1, r.v1, r.v0, r.v0];
+        let color = u32::from_le_bytes([255, 255, 255, (opacity * 255.0) as u8]);
+        for i in 0..3 {
+            for j in 0..3 {
+                for (a, b) in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] {
+                    let d = centre + Vec3::new(xs[a], ys[b], 0.0);
+                    out.push(super::Vertex {
+                        pos: (c + rot * d).to_array(),
+                        uv: [us[a], vs[b]],
+                        layer: 0,
+                        color,
+                        light: 240 | 240 << 8,
+                        normal: [0; 4],
+                        glint_uv: [0.0; 2],
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `VROverlayMovementState.onRender`'s icon: the last state that holds wins.
+/// [sprinting, sneaking, swimming, crawling, flying, fall flying, climbing].
+fn visor_movement_icon(s: [bool; 7]) -> Option<&'static str> {
+    let [sprint, sneak, swim, crawl, fly, glide, climb] = s;
+    let mut icon = None;
+    for (on, name) in [
+        (sprint, "run"),
+        (sneak, "sneak"),
+        (swim, "swim"),
+        (crawl, "crawl"),
+        (fly, if sprint { "fast_flying" } else { "flying" }),
+        (glide, "fall_flying"),
+        (climb, "climb"),
+    ] {
+        if on {
+            icon = Some(name);
+        }
+    }
+    icon
+}
+
+impl Game<'_> {
+    /// Visor's `VROverlayMovementState`: the movement state's icon on the offhand (`OFFHAND`
+    /// anchor, offset (0.06, -0.0178, 0.2628), turned 90 degrees about y, scale 0.05), drawn
+    /// into the top-left 256 of its 400 px screen, in the world (not a HUD layer).
+    pub(crate) fn vr_visor_movement_geometry(&self, camera: [f64; 3], out: &mut Vec<super::Vertex>) {
+        if !super::vr_settings::vr_settings().visor || self.screen != super::Screen::Playing || self.riding.is_some() {
+            return;
+        }
+        let Some(p) = self.player.as_ref() else { return };
+        if p.spectator {
+            return;
+        }
+        let state = [
+            p.sprinting,
+            p.shift_key_down,
+            p.swimming,
+            p.vr_crawl,
+            p.flying,
+            p.fall_flying,
+            super::visor_room_climb::climbing(),
+        ];
+        let Some(icon) = visor_movement_icon(state) else { return };
+        let Some(r) = self.gui.atlas.sprites.get(&format!("horizon/visor/movement/{icon}")).copied() else { return };
+        let Some(room) = horizon_vr::render_room() else { return };
+        // The overlay's visibility and pose options (default: on the offhand, scale 0.05).
+        let Some((centre, rot, width)) = horizon_vr::overlay_pose(horizon_vr::overlay_options::Overlay::MovementState) else {
+            return;
+        };
+        let half = width * 0.5;
+        let (x0, y0) = (-half, half);
+        let side = 2.0 * half * 256.0 / 400.0;
+        let corners = [
+            (Vec3::new(x0, y0 - side, 0.0), [r.u0, r.v1]),
+            (Vec3::new(x0 + side, y0 - side, 0.0), [r.u1, r.v1]),
+            (Vec3::new(x0 + side, y0, 0.0), [r.u1, r.v0]),
+            (Vec3::new(x0, y0, 0.0), [r.u0, r.v0]),
+        ];
+        // Both faces: Visor's overlay quads are not culled.
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            for i in order {
+                let (d, uv) = corners[i];
+                let w = room.to_world(centre + rot * d);
+                out.push(super::Vertex {
+                    pos: [(w[0] - camera[0]) as f32, (w[1] - camera[1]) as f32, (w[2] - camera[2]) as f32],
+                    uv,
+                    layer: 0,
+                    color: u32::MAX,
+                    light: 240 | 240 << 8,
+                    normal: [0; 4],
+                    glint_uv: [0.0; 2],
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn vr_visor_movement_icon_last_state_wins() {
+    assert_eq!(visor_movement_icon([false; 7]), None);
+    assert_eq!(visor_movement_icon([true, true, false, false, false, false, false]), Some("sneak"));
+    assert_eq!(visor_movement_icon([true, false, false, false, true, false, false]), Some("fast_flying"));
+    assert_eq!(visor_movement_icon([false, false, false, false, true, false, false]), Some("flying"));
+    assert_eq!(visor_movement_icon([true, true, true, true, true, true, true]), Some("climb"));
+}
+
+/// Visor's chat overlay (`VROverlayChat`): the HUD vertices that drew the chat this frame, for
+/// their own quad. Visor Mode in 3D only; the chat stays on the HUD otherwise.
+static VISOR_CHAT: std::sync::Mutex<Option<std::ops::Range<u32>>> = std::sync::Mutex::new(None);
+
+/// Visor's chat overlays take the chat off the HUD.
+pub(crate) fn visor_chat() -> bool {
+    horizon_vr::pad().is_some() && !horizon_vr::screen_mode() && super::vr_settings::vr_settings().visor
+}
+
+pub(crate) fn set_visor_chat_drawn(range: std::ops::Range<u32>) {
+    *VISOR_CHAT.lock().unwrap_or_else(|e| e.into_inner()) = (visor_chat() && !range.is_empty()).then_some(range);
+}
+
+pub(crate) fn visor_chat_drawn() -> std::ops::Range<u32> {
+    VISOR_CHAT.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(0..0)
+}
+
+pub(crate) fn take_visor_chat_drawn() -> Option<std::ops::Range<u32>> {
+    VISOR_CHAT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Visor's `GameEffectEndCredits` clock while the credits show: the last frame, the fade (0..1
+/// over 1.2 s), the void's drift (degrees, 1 a second), the portal clock (60 ticks a second).
+static CREDITS: std::sync::Mutex<Option<(std::time::Instant, f32, f32, f32)>> = std::sync::Mutex::new(None);
+
+/// `GameEffectEndCredits`'s veil (`renderInBlockEffect`) while the world still shows: black
+/// fading in over the first half of the fade, for the eye tint.
+pub(crate) fn vr_visor_credits_veil() -> Option<f32> {
+    let c = CREDITS.lock().unwrap_or_else(|e| e.into_inner());
+    c.and_then(|(_, fade, _, _)| (fade < 0.5).then_some(fade / 0.5))
+}
+
+/// The veil's alpha: in over the first half of the fade, out over the second.
+fn credits_veil(fade: f32) -> f32 {
+    if fade < 0.5 { fade / 0.5 } else { (1.0 - fade) / 0.5 }
+}
+
+impl Game<'_> {
+    /// `DecoratorWinScreen` (Visor Mode, the credits screen over a level): `init` resets the
+    /// clock, each frame advances it (`advance`); past half the fade the void and floor show.
+    pub(crate) fn vr_visor_credits_frame(&self) {
+        let on = super::vr_settings::vr_settings().visor
+            && horizon_vr::pad().is_some()
+            && self.player.is_some()
+            && self.screen == super::Screen::Win;
+        let mut c = CREDITS.lock().unwrap_or_else(|e| e.into_inner());
+        if !on {
+            *c = None;
+            horizon_vr::set_credits_scene(None);
+            return;
+        }
+        let now = std::time::Instant::now();
+        if c.is_none() {
+            // `orientWinScreen`: the room turns back to 0.
+            if let Some(vr) = super::vr_player::vr_player().as_mut() {
+                vr.world_rotation = 0.0;
+            }
+        }
+        let (last, fade, drift, ticks) = c.get_or_insert((now, 0.0, 0.0, 0.0));
+        let seconds = now.duration_since(*last).as_secs_f32();
+        *last = now;
+        *fade = (*fade + seconds / 1.2).min(1.0);
+        *drift += seconds;
+        *ticks += seconds * 60.0;
+        horizon_vr::set_credits_scene((*fade >= 0.5).then(|| (drift.to_radians(), *ticks, credits_veil(*fade))));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vr_visor_credits_veil_fades_in_then_out() {
+    assert_eq!(credits_veil(0.0), 0.0);
+    assert_eq!(credits_veil(0.25), 0.5);
+    assert_eq!(credits_veil(0.5), 1.0);
+    assert_eq!(credits_veil(1.0), 0.0);
 }

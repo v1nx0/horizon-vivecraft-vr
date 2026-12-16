@@ -77,7 +77,8 @@ impl Game<'_> {
             return;
         };
         let pad = horizon_vr::pad();
-        let grip = pad.is_some_and(|p| p.right_bumper) && !horizon_vr::gui_open();
+        let grip = pad.is_some_and(|p| p.right_bumper)
+            && !horizon_vr::gui_open();
         let trigger = pad.is_some_and(|p| p.triggers[1] > 0.5) && !horizon_vr::gui_open();
         let (photo, pose) = camera(|c| {
             let Some(cam) = c.as_mut() else {

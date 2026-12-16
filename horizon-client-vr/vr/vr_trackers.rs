@@ -141,7 +141,7 @@ pub(super) struct ClimbTracker {
 
 /// The side of a ladder or vine a hand grabbed (`grabDirection`).
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Grab {
+pub(super) enum Grab {
     North,
     South,
     East,
@@ -214,7 +214,11 @@ static LAST_HOTBAR: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::n
 
 impl ClimbTracker {
     pub fn is_grabbing_ladder(&self) -> bool {
-        self.latched[0] || self.latched[1]
+        if super::vr_settings::vr_settings().visor {
+            super::visor_room_climb::climbing()
+        } else {
+            self.latched[0] || self.latched[1]
+        }
     }
 }
 
@@ -231,6 +235,7 @@ pub(super) struct SwingTracker {
     tip_history: [History; 2],
     /// `lastHitEffectPos`: the block a roomscale hit is breaking.
     last_hit: Option<[i32; 3]>,
+    last_hit_tick: u64,
 }
 
 impl Default for SwingTracker {
@@ -246,6 +251,7 @@ impl Default for SwingTracker {
             weapon_tip: [None; 2],
             tip_history: Default::default(),
             last_hit: None,
+            last_hit_tick: 0,
         }
     }
 }
@@ -257,6 +263,11 @@ struct Dismount {
     sneak_ticks: u8,
 }
 static DISMOUNT: std::sync::Mutex<Dismount> = std::sync::Mutex::new(Dismount { premount: None, delay: 0, sneak_ticks: 0 });
+
+/// `TaskVehicle.premountPosRoom`: the head's room x, z on mounting.
+pub(super) fn visor_premount() -> Option<[f32; 2]> {
+    DISMOUNT.lock().unwrap_or_else(|e| e.into_inner()).premount
+}
 
 /// `SwingTracker.SPEED_THRESH`: 2.5 m/s at 0.3 m along the hand is an intended smack.
 const SPEED_THRESH: f32 = 2.5;
@@ -270,12 +281,13 @@ enum Held {
     Sword,
 }
 
-fn held_kind(item: Option<&str>) -> Held {
+fn held_kind(item: Option<&str>, visor: bool) -> Held {
     let Some(item) = item else {
         return Held::Empty;
     };
     let name = item.trim_start_matches("minecraft:");
-    if name.ends_with("_sword") || name == "trident" || name.ends_with("_spear") || name == "mace" {
+    // Visor's weapons leave the spears out (`TaskSwing.getItemProperties`).
+    if name.ends_with("_sword") || name == "trident" || (!visor && name.ends_with("_spear")) || name == "mace" {
         Held::Sword
     } else if name.ends_with("_pickaxe")
         || name.ends_with("_axe")
@@ -305,17 +317,6 @@ fn held_kind(item: Option<&str>) -> Held {
     }
 }
 
-fn face_index(face: [i32; 3]) -> u8 {
-    match face {
-        [0, -1, 0] => 0,
-        [0, 1, 0] => 1,
-        [0, 0, -1] => 2,
-        [0, 0, 1] => 3,
-        [-1, 0, 0] => 4,
-        _ => 5,
-    }
-}
-
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -332,7 +333,7 @@ fn wv(p: [f64; 3]) -> WVec3 {
     WVec3::new(p[0], p[1], p[2])
 }
 
-fn bounds(a: [f64; 3], b: [f64; 3]) -> Aabb {
+pub(super) fn bounds(a: [f64; 3], b: [f64; 3]) -> Aabb {
     Aabb::new(
         WVec3::new(a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])),
         WVec3::new(a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])),
@@ -351,6 +352,12 @@ fn include(b: Aabb, p: [f64; 3]) -> Aabb {
 impl Game<'_> {
     /// The trackers' tick (`VRPlayer.tick`'s `PER_TICK` trackers).
     pub(super) fn vr_tick_trackers(&mut self, poses: Poses) -> horizon_client::Result<()> {
+        self.visor_swing_tick += 1;
+        if self.visor_better_swinging() {
+            self.visor_confirm_pending_breaks();
+        } else {
+            self.visor_pending_breaks.clear();
+        }
         let Some(data) = vr_player().as_ref().and_then(|v| v.pre) else {
             return Ok(());
         };
@@ -364,6 +371,7 @@ impl Game<'_> {
         // Seated mode has no roomscale tracker input.  Clear the states that a previous
         // standing tick could have left behind before returning.
         if super::vr_settings::vr_settings().seated {
+            self.visor_room_climb_clear();
             super::vr_run::vr_run_reset();
             if let Some(player) = self.player.as_mut() {
                 player.vr_crawl = false;
@@ -378,6 +386,13 @@ impl Game<'_> {
             return Ok(());
         }
         self.vr_run_tracker();
+        let visor = super::vr_settings::vr_settings().visor;
+        if visor {
+            if let Some(vr) = vr_player().as_mut() {
+                vr.trackers.climb = ClimbTracker::default();
+            }
+            self.visor_room_climb_tick(data)?;
+        }
         self.vr_crawl_tracker();
         self.vr_immersive_tick(data)?;
         self.vr_camera_tick(data);
@@ -392,8 +407,7 @@ impl Game<'_> {
             };
             // `MCVR.updateAim`'s histories, in the room.
             let hmd = poses.hmd;
-            let pivot = hmd.rotation() * Vec3::new(0.0, -0.1, 0.1) + hmd.translation();
-            vr.trackers.hmd_pivot_history.add(pivot);
+            vr.trackers.hmd_pivot_history.add(super::vr_height::head_pivot(&hmd));
             for c in 0..2 {
                 if let Some(aim) = poses.aim[c] {
                     vr.trackers.controller_history[c].add(aim.translation());
@@ -403,7 +417,10 @@ impl Game<'_> {
         self.vr_jump_tracker();
         self.vr_sneak_tracker();
         self.vr_dismount_tracker();
-        self.vr_climb_tracker(data)?;
+        self.visor_boat_tracker();
+        if !visor {
+            self.vr_climb_tracker(data)?;
+        }
         self.vr_bow_tracker(data)?;
         self.vr_eating_tracker(data)?;
         self.vr_interact_tracker(data)?;
@@ -426,9 +443,39 @@ impl Game<'_> {
             && self.riding.is_none()
     }
 
+    /// `RoomTasksUtils.isBodyFree`.
+    fn visor_body_free(&self) -> bool {
+        self.riding.is_none()
+            && self.sleeping.is_none()
+            && self.player.as_ref().is_some_and(|p| {
+                !p.health.dead_or_dying()
+                    && !p.spectator
+                    && !p.flying
+                    && !p.fall_flying
+                    && p.auto_spin_attack_ticks <= 0
+            })
+    }
+
+    /// `RoomTasksUtils.isSubmerged`: in water or lava, with it at the feet and the block above.
+    fn visor_submerged(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| {
+            let b = [p.position.x.floor() as i32, p.position.y.floor() as i32, p.position.z.floor() as i32];
+            (p.fluids.was_touching_water || p.is_in_lava())
+                && (0..2).all(|dy| self.visor_swim_fluid([b[0], b[1] + dy, b[2]]))
+        })
+    }
+
+    /// `RoomTasksUtils.canSneakOrCrawl`.
+    pub(super) fn visor_can_sneak_or_crawl(&self) -> bool {
+        self.visor_body_free() && !self.visor_submerged() && !super::visor_room_climb::climbing()
+    }
+
     /// `JumpTracker.activeProcess` without jump boots: the head rising fast above standing
     /// height jumps.
     fn vr_jump_tracker(&mut self) {
+        if super::visor_room_climb::climbing() {
+            return;
+        }
         if self.vr_boots_jump() {
             return;
         }
@@ -437,7 +484,19 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|p| p.fluids.was_touching_water);
         let shift = self.player.as_ref().is_some_and(|p| p.shift_key_down);
-        let active = self.vr_on_ground_alive() && !in_fluid && !shift && super::vr_settings::vr_settings().jump;
+        let active = if super::vr_settings::vr_settings().visor {
+            // `TaskRoomJump.isActive`: no screen, a free body, not deep in a fluid.
+            use horizon_client::motion::{LAVA, WATER};
+            self.screen == Screen::Playing
+                && self.visor_body_free()
+                && self.player.as_ref().is_some_and(|p| {
+                    let limit = p.fluid_jump_threshold();
+                    p.ground.on_ground && p.fluid_height(WATER) <= limit && p.fluid_height(LAVA) <= limit
+                })
+        } else {
+            self.vr_on_ground_alive() && !in_fluid
+        } && !shift
+            && super::vr_settings::vr_settings().jump;
         let mut guard = vr_player();
         let Some(vr) = guard.as_mut() else {
             return;
@@ -466,13 +525,17 @@ impl Game<'_> {
     fn vr_sneak_tracker(&mut self) {
         let crawling = self.player.as_ref().is_some_and(|p| p.vr_crawl);
         let on_ladder = self.player.as_ref().is_some_and(|p| p.on_climbable);
-        let active = self.screen != Screen::Dead
-            && super::vr_settings::vr_settings().sneak
-            && self.riding.is_none()
-            && self
-                .player
-                .as_ref()
-                .is_some_and(|p| p.ground.on_ground || on_ladder);
+        let active = super::vr_settings::vr_settings().sneak
+            && if super::vr_settings::vr_settings().visor {
+                self.visor_can_sneak_or_crawl()
+            } else {
+                self.screen != Screen::Dead
+                    && self.riding.is_none()
+                    && self
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.ground.on_ground || on_ladder)
+            };
         let mut guard = vr_player();
         let Some(vr) = guard.as_mut() else {
             return;
@@ -536,6 +599,12 @@ impl Game<'_> {
 
     /// `SwingTracker.activeProcess`.
     fn vr_swing_tracker(&mut self, data: VrData) -> horizon_client::Result<()> {
+        let better = self.visor_better_swinging();
+        let visor_swing = better || self.visor_two_handed();
+        // TaskSwing.isActive allows swinging while blocking only when negotiated.
+        let can_swing = !visor_swing
+            || super::visor_net::server_settings().attacks_while_blocking
+            || self.player_blocking(None, "minecraft:player_attack", false).is_none();
         let active = {
             let mut guard = vr_player();
             let Some(vr) = guard.as_mut() else {
@@ -547,13 +616,22 @@ impl Game<'_> {
                 swing.disable_swing -= 1;
                 false
             } else {
-                // `WeaponCollision.AUTO`: off in creative; Visor's TaskSwing: `swing.in_creative`.
+                // `WeaponCollision.AUTO`: off in creative, unless `swing.in_creative` (Visor's
+                // TaskSwing; Horizon offers it in Vivecraft mode too).
                 let vs = super::vr_settings::vr_settings();
-                !jumping
+                // Visor's `isActive`: no vehicle, no room-climb grab, alive; no jump gate.
+                (if vs.visor {
+                    self.riding.is_none()
+                        && !super::visor_room_climb::climbing()
+                        && self.player.as_ref().is_some_and(|p| !p.health.dead_or_dying())
+                } else {
+                    !jumping
+                })
+                    && can_swing
                     && vs.weapon_collision
                     && self.screen == Screen::Playing
                     && self.sleeping.is_none()
-                    && (!self.creative || (vs.visor && vs.swing_in_creative))
+                    && (!self.creative || vs.swing_in_creative)
                     && self.player.as_ref().is_some_and(|p| !p.spectator)
             }
         };
@@ -575,10 +653,9 @@ impl Game<'_> {
             return Ok(());
         }
         // A roomscale hit the player walked away from (reach + 2 blocks) stops.
-        if let (Some(pos), Some(p)) = (
-            vr_player().as_ref().and_then(|v| v.trackers.swing.last_hit),
-            self.player.as_ref().map(|p| p.position),
-        ) {
+        // The guard drops here: an `if let` on it would hold the lock the body takes again.
+        let last_hit = vr_player().as_ref().and_then(|v| v.trackers.swing.last_hit);
+        if let (Some(pos), Some(p)) = (last_hit, self.player.as_ref().map(|p| p.position)) {
             let c = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
             let d = (c[0] - p.x).powi(2) + (c[1] - p.y).powi(2) + (c[2] - p.z).powi(2);
             let reach = self.block_reach + 2.0;
@@ -602,20 +679,32 @@ impl Game<'_> {
             let climbing = vr_player()
                 .as_ref()
                 .is_some_and(|v| v.trackers.climb.latched[c]);
-            if climbing {
+            // TaskSwing.onRun skips the hand that is already using an item.
+            if climbing || (vs.visor && self.used_hand() == Some(hand)) {
+                if let Some(vr) = vr_player().as_mut().filter(|_| vs.visor) {
+                    // `resetSwingState`.
+                    let s = &mut vr.trackers.swing;
+                    s.last_hand_pos[i] = None;
+                    s.attacking_point[i] = None;
+                    s.weapon_tip[i] = None;
+                    s.last_weapon_solid[i] = false;
+                    s.last_hit_entities[i].clear();
+                }
                 continue;
             }
             let hand_pos = data.controller_pos(c);
+            // Vivecraft swings along the grip, Visor (`getHand`) along the aim.
             let grip_rot = data.poses.grip[c]
+                .filter(|_| !vs.visor)
                 .or(data.poses.aim[c])
                 .map_or(data.poses.hmd.rotation(), |p| p.rotation());
             let world_rot = data.room.turn() * grip_rot;
             let hand_dir = world_rot * Vec3::NEG_Z;
             let item = match hand {
-                Hand::Main => self.held().map(|s| s.item.to_string()),
-                Hand::Off => self.offhand.as_ref().map(|s| s.item.to_string()),
+                Hand::Main => self.stack_in(self.selected).map(|s| s.item.to_string()),
+                Hand::Off => self.stack_in(super::shield::OFFHAND_SLOT).map(|s| s.item.to_string()),
             };
-            let kind = held_kind(item.as_deref());
+            let kind = held_kind(item.as_deref(), vs.visor);
             let player_reach = (self.entity_reach.min(6.0) - 0.5) as f32;
             let (mut weapon_length, entity_reach_add) = match kind {
                 Held::Sword => (0.6, player_reach - 0.6),
@@ -639,7 +728,7 @@ impl Game<'_> {
                 let base = data.poses.aim[c].map_or(Vec3::ZERO, |p| p.translation());
                 let tip = base + grip_rot * Vec3::NEG_Z * 0.3;
                 s.tip_history[i].add(tip);
-                let speed = s.tip_history[i].average_speed(0.33);
+                let speed = s.tip_history[i].average_speed(if vs.visor { 0.31 } else { 0.33 });
                 let can_act = speed > threshold && !s.last_weapon_solid[i];
                 (
                     speed,
@@ -669,25 +758,21 @@ impl Game<'_> {
             if let Some(p) = last_tip {
                 tip_box = include(tip_box, p);
             }
-            let _ = last_attack;
-            let vehicle = self.riding;
-            let mobs: Vec<(usize, u32)> = self
-                .mobs
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| !m.removed && Some(m.id) != vehicle && m.bounds().intersects(tip_box))
-                .map(|(k, m)| (k, m.id))
-                .collect();
+            let mut player_box = bounds(hand_pos, attacking_point);
+            if let Some(p) = last_attack {
+                player_box = include(player_box, p);
+            }
+            let targets = self.vr_swing_targets(tip_box, player_box);
             let mut in_entity = false;
             let already: Vec<u32> = vr_player()
                 .as_ref()
                 .map(|v| v.trackers.swing.last_hit_entities[i].clone())
                 .unwrap_or_default();
-            for &(k, id) in &mobs {
+            for &(id, centre) in &targets {
                 if already.contains(&id) || !entity_act {
                     continue;
                 }
-                self.vr_attack_mob(k, hand);
+                self.vr_attack_entity(id, centre, hand);
                 horizon_vr::haptic(c, 1000);
                 in_entity = true;
             }
@@ -701,7 +786,7 @@ impl Game<'_> {
                         s.last_weapon_solid[i] = true;
                     }
                     s.last_hit_entities[i] = if speed > threshold {
-                        mobs.iter().map(|m| m.1).collect()
+                        targets.iter().map(|t| t.0).collect()
                     } else {
                         Vec::new()
                     };
@@ -744,13 +829,21 @@ impl Game<'_> {
                     let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
                     let name = self.res.facts().get(state).name.to_string();
                     // `swordBlockCollision`: a sword breaks only what it breaks at once.
-                    let mineable = self.destroy_progress(hit.pos) >= 1.0;
+                    let mineable = if self.visor_two_handed() {
+                        self.with_hand(hand, |g| g.destroy_progress(hit.pos))
+                    } else {
+                        self.destroy_progress(hit.pos)
+                    } >= 1.0;
                     // Ladders and vines are for climbing (`realisticClimbEnabled`).
-                    let protected = !shift
-                        && (name.ends_with("ladder")
-                            || name.ends_with("vine")
-                            || name.ends_with("vines")
-                            || name.ends_with("vines_plant"));
+                    let protected = if vs.visor {
+                        super::visor_room_climb::is_climbable(&name)
+                    } else {
+                        !shift
+                            && (name.ends_with("ladder")
+                                || name.ends_with("vine")
+                                || name.ends_with("vines")
+                                || name.ends_with("vines_plant"))
+                    };
                     if (kind == Held::Sword && !mineable) || protected {
                         continue;
                     }
@@ -775,15 +868,29 @@ impl Game<'_> {
                     if let Some(vr) = vr_player().as_mut() {
                         vr.trackers.swing.last_weapon_solid[i] = true;
                     }
-                    if vr_is_openable(&name) {
+                    let visor = super::vr_settings::vr_settings().visor;
+                    if visor && self.visor_swing_farms(hand, &name, &hit) {
+                        // TaskSwing.handleBlockSwing: a hoe on a crop or stem, or one it would
+                        // till, is used on it, three hits' haptics.
+                        total_hits = 3;
+                        self.vr_use_on(hit, hand)?;
+                    } else if !visor && vr_is_openable(&name) {
                         // Roomscale door punching (`doorHitting`).
                         self.vr_use_on(hit, hand)?;
-                    } else if name.ends_with("note_block") {
-                        self.vr_roomscale_mine(hit.pos, face_index(hit.face), 1, hand)?;
+                    } else if better {
+                        self.visor_mine_better(hit, state, total_hits, hand);
+                    } else if !visor && !visor_swing && name.ends_with("note_block") {
+                        self.vr_roomscale_mine(hit, 1, hand);
                     } else {
-                        let still = self.vr_roomscale_mine(hit.pos, face_index(hit.face), total_hits, hand)?;
+                        let hits = if !visor && name.ends_with("note_block") { 1 } else { total_hits };
+                        let still = self.vr_roomscale_mine(hit, hits, hand);
+                        // TaskSwing.swingMining: dust after either mining path.
+                        if visor {
+                            self.visor_swing_dust(hit, state, 3 * hits);
+                        }
                         if let Some(vr) = vr_player().as_mut() {
                             vr.trackers.swing.last_hit = still.then_some(hit.pos);
+                            vr.trackers.swing.last_hit_tick = self.visor_swing_tick;
                         }
                     }
                     horizon_vr::haptic(c, 250 * total_hits);
@@ -797,6 +904,84 @@ impl Game<'_> {
         }
         let _ = yaw_of;
         Ok(())
+    }
+
+    /// The pickable entities a swing reaches and their boxes' centres: players only as far as the
+    /// item itself (`attackingPoint`), everything else to the weapon's tip.
+    fn vr_swing_targets(&self, tip: Aabb, player: Aabb) -> Vec<(u32, WVec3)> {
+        let boxed = |b: ([f64; 3], [f64; 3])| bounds(b.0, b.1);
+        let mut all: Vec<(u32, Aabb)> = self.boats.iter().map(|b| (b.id, b.bounds())).collect();
+        all.extend(self.carts.iter().map(|c| (c.id, c.bounds())));
+        all.extend(self.tnts.iter().map(|t| (t.id, t.bounds())));
+        all.extend(self.item_frames.iter().map(|f| (f.id, boxed(f.bounds()))));
+        all.extend(self.paintings.iter().map(|p| (p.id, boxed(p.bounds()))));
+        all.extend(self.cushions.iter().map(|c| (c.id, boxed(c.bounds()))));
+        all.extend(self.armor_stands.iter().filter(|a| !a.marker).map(|a| (a.id, a.bounds())));
+        all.extend(self.interactions.iter().map(|(&id, i)| (id as u32, i.bounds())));
+        all.extend(self.remote_special_targets());
+        all.extend(
+            self.creatures
+                .projectiles
+                .iter()
+                .filter(|p| super::deflect::attackable(p))
+                .map(|p| (p.id, p.bounds())),
+        );
+        let mobs = self.mobs.iter().filter(|m| !m.removed).map(|m| {
+            (m.id, m.bounds(), if &*m.kind.id == "minecraft:player" { player } else { tip })
+        });
+        all.into_iter()
+            .map(|(id, b)| (id, b, tip))
+            .chain(mobs)
+            .filter(|&(id, b, reach)| id != 0 && Some(id) != self.riding && b.intersects(reach))
+            .map(|(id, b, _)| (id, b.center()))
+            .collect()
+    }
+
+    /// `ItemClassifier.FARMING_TOOL` on `BlockClassifier.FARMABLE_BLOCK`, or where the hoe's
+    /// `useOn` would succeed (tilling).
+    fn visor_swing_farms(&self, hand: Hand, block: &str, hit: &Hit) -> bool {
+        let stack = match hand {
+            Hand::Main => self.stack_in(self.selected),
+            Hand::Off => self.stack_in(super::shield::OFFHAND_SLOT),
+        };
+        let Some(stack) = stack.filter(|s| horizon_gameplay::piglins::item_in_tag(self, "minecraft:hoes", &s.item)) else {
+            return false;
+        };
+        let farmable = matches!(
+            block,
+            "minecraft:wheat"
+                | "minecraft:carrots"
+                | "minecraft:potatoes"
+                | "minecraft:beetroots"
+                | "minecraft:torchflower_crop"
+                | "minecraft:pumpkin_stem"
+                | "minecraft:melon_stem"
+                | "minecraft:attached_pumpkin_stem"
+                | "minecraft:attached_melon_stem"
+        );
+        farmable || self.block_transform(&stack.clone(), hit).is_some()
+    }
+
+    /// TaskSwing.isKeepingVanillaMining gives another swing 20 ticks to arrive. Vivecraft's break
+    /// waits as long as the player stays near (`MinecraftVRMixin`'s `lastClick`).
+    pub(super) fn visor_keeps_swing_mining(&self, pos: [i32; 3]) -> bool {
+        let visor = super::vr_settings::vr_settings().visor;
+        self.vr_running()
+            && vr_player().as_ref().is_some_and(|vr| {
+                let swing = &vr.trackers.swing;
+                swing.last_hit == Some(pos)
+                    && (!visor || self.visor_swing_tick.saturating_sub(swing.last_hit_tick) <= 20)
+            })
+    }
+
+    /// The attack button took the break over: letting go of it stops it (`lastClick`).
+    pub(super) fn vr_click_takes_mining(&self) {
+        if self.vr_running()
+            && !super::vr_settings::vr_settings().visor
+            && let Some(vr) = vr_player().as_mut()
+        {
+            vr.trackers.swing.last_hit = None;
+        }
     }
 
     /// `SwingTracker.constrain`: `end`, or where a block cuts the line to it.
@@ -823,7 +1008,7 @@ fn unused(_: WVec3) {
 }
 
 /// `ClimbTracker`'s grab boxes, in the block (`northBB`...): the face a ladder or vine hangs on.
-fn grab_box(dir: Grab) -> [f64; 6] {
+pub(super) fn grab_box(dir: Grab) -> [f64; 6] {
     match dir {
         Grab::North => [0.1, 0.0, 0.9, 0.9, 1.0, 1.1],
         Grab::South => [0.1, 0.0, -0.1, 0.9, 1.0, 0.1],
@@ -832,7 +1017,7 @@ fn grab_box(dir: Grab) -> [f64; 6] {
     }
 }
 
-fn block_of(p: [f64; 3]) -> [i32; 3] {
+pub(super) fn block_of(p: [f64; 3]) -> [i32; 3] {
     p.map(|v| v.floor() as i32)
 }
 
@@ -912,7 +1097,7 @@ impl Game<'_> {
     }
 
     /// The player's box moved to `at`.
-    fn vr_player_box_at(&self, at: [f64; 3]) -> Option<Aabb> {
+    pub(super) fn vr_player_box_at(&self, at: [f64; 3]) -> Option<Aabb> {
         let p = self.player.as_ref()?;
         let half = f64::from(p.dimensions.width) / 2.0;
         let height = f64::from(p.dimensions.height);
@@ -923,7 +1108,12 @@ impl Game<'_> {
     }
 
     /// `findValidPlayerPos`: the new position, else with an axis left where it was.
-    fn vr_find_valid_pos(&mut self, new: [f64; 3], feedback: bool) -> horizon_client::Result<[f64; 3]> {
+    pub(super) fn vr_find_valid_pos(
+        &mut self,
+        new: [f64; 3],
+        feedback: bool,
+        mut fits: impl FnMut(&mut Self, [f64; 3], Aabb) -> horizon_client::Result<bool>,
+    ) -> horizon_client::Result<[f64; 3]> {
         let Some(old) = self.player.as_ref().map(|p| [p.position.x, p.position.y, p.position.z]) else {
             return Ok(new);
         };
@@ -951,7 +1141,7 @@ impl Game<'_> {
             let Some(bb) = self.vr_player_box_at(c) else {
                 return Ok(old);
             };
-            if self.vr_no_collision(bb)? {
+            if fits(self, c, bb)? {
                 if feedback && i > 1 {
                     horizon_vr::haptic(0, 100);
                     horizon_vr::haptic(1, 100);
@@ -1191,7 +1381,7 @@ impl Game<'_> {
                 }
             }
         }
-        let valid = self.vr_find_valid_pos(new, true)?;
+        let valid = self.vr_find_valid_pos(new, true, |game, _, bb| game.vr_no_collision(bb))?;
         self.vr_set_player_pos(valid);
         Ok(())
     }
@@ -1224,9 +1414,9 @@ pub(super) fn vr_taken_triggers() -> [bool; 2] {
 impl Game<'_> {
     pub(super) fn vr_hand_stack(&self, c: usize) -> Option<horizon_client::items::ItemStack> {
         if c == 0 {
-            self.held().cloned()
+            self.stack_in(self.selected).cloned()
         } else {
-            self.offhand.clone()
+            self.stack_in(super::shield::OFFHAND_SLOT).cloned()
         }
     }
     fn vr_use_animation(&self, c: usize) -> horizon_core::use_animation::UseAnimation {
@@ -1246,7 +1436,15 @@ impl Game<'_> {
         let item = self.vr_hand_stack(c).map(|s| s.item.to_string());
         let refused = vr_player().as_ref().is_some_and(|v| v.trackers.eating.refused[c] == item);
         if self.using.is_none() && !refused {
-            self.vr_use_in_air()?;
+            // `gameMode.useItem` with this hand, whatever the other one holds.
+            if self.remote.is_some() {
+                let hand = if c == 0 { Hand::Main } else { Hand::Off };
+                if self.remote_use_item(hand) {
+                    self.heights.item_used(hand);
+                }
+            } else {
+                self.vr_use_in_air()?;
+            }
             if self.using.is_none()
                 && let Some(vr) = vr_player().as_mut()
             {
@@ -1290,7 +1488,7 @@ impl Game<'_> {
         let hmd = data.poses.hmd;
         let mouth = hmd.translation();
         for c in 0..2 {
-            if !edible(anims[c]) {
+            if !edible(anims[c]) || (vs.visor && horizon_vr::cursor_focus(c).is_some()) {
                 continue;
             }
             let food = {
@@ -1381,7 +1579,7 @@ impl Game<'_> {
             return Ok(());
         }
         let has_ammo = self.inventory.iter().flatten().any(|s| s.item.ends_with("arrow"))
-            || self.offhand.as_ref().is_some_and(|s| s.item.ends_with("arrow"))
+            || self.stack_in(super::shield::OFFHAND_SLOT).is_some_and(|s| s.item.ends_with("arrow"))
             || self.creative;
         let height = self.player.as_ref().map_or(1.8, |p| p.dimensions.height);
         let max_draw = height * 0.22;
@@ -1563,6 +1761,7 @@ impl Game<'_> {
                     horizon_vr::haptic(c, 750);
                 }
                 Some(Touch::Mob(k)) => {
+                    self.visor_set_active_hand(hand);
                     self.vr_interact_mob(k)?;
                     horizon_vr::haptic(c, 750);
                 }
@@ -1748,6 +1947,9 @@ impl Game<'_> {
     /// `SwimTracker.activeProcess`: breaststrokes, the hands moving apart in front of the head,
     /// push the player through water along the strokes.
     fn vr_swim_tracker(&mut self, data: VrData) {
+        if super::vr_settings::vr_settings().visor {
+            return self.visor_room_swim(data);
+        }
         let (in_water, still) = self.player.as_ref().map_or((false, false), |p| {
             (p.fluids.was_touching_water, p.move_vector == [0.0, 0.0])
         });
@@ -1784,5 +1986,79 @@ impl Game<'_> {
                 p.velocity.z + f64::from(m.z),
             );
         }
+    }
+
+    /// Visor's `TaskRoomSwim`: the same strokes with Visor's gain, speed caps per fluid and
+    /// pose, and the swimming/sprinting flags from the stroke speed.
+    fn visor_room_swim(&mut self, data: VrData) {
+        // `isClimbing()` is TaskRoomClimb's grab.
+        let climbing = super::visor_room_climb::climbing();
+        let active = super::vr_settings::vr_settings().swim
+            && self.screen == Screen::Playing
+            && !horizon_vr::gui_open()
+            && !climbing
+            && self.visor_body_free()
+            && self.player.as_ref().is_some_and(|p| p.move_vector == [0.0, 0.0])
+            && self.visor_submerged();
+        if !active {
+            if let Some(vr) = vr_player().as_mut() {
+                vr.trackers.swim.motion = Vec3::ZERO;
+                vr.trackers.swim.last_dist = 0.0;
+            }
+            return;
+        }
+        let r = data.controller_pos(0);
+        let l = data.controller_pos(1);
+        let middle: [f64; 3] = std::array::from_fn(|i| (l[i] - r[i]) * 0.5 + r[i]);
+        let pivot = data.head_pivot();
+        let chest = [pivot[0], pivot[1] - 0.3, pivot[2]];
+        let to = sub(middle, chest);
+        let move_dir = (Vec3::new(to[0] as f32, to[1] as f32, to[2] as f32).normalize_or_zero() + data.hmd_dir()) * 0.5;
+        let aim = (data.controller_dir(0) + data.controller_dir(1)) * 0.5;
+        let power = (aim + move_dir).length() / 2.0;
+        let distance = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt() as f32;
+        let Some(p) = self.player.as_ref() else { return };
+        let swim_pose = p.swimming || p.pose == crate::pose::Pose::Swimming;
+        let cap = match (p.is_in_lava(), swim_pose) {
+            (true, true) => 0.03,
+            (true, false) => 0.02,
+            (false, true) => 0.13,
+            (false, false) => 0.10,
+        };
+        let m = {
+            let mut guard = vr_player();
+            let Some(vr) = guard.as_mut() else { return };
+            let s = &mut vr.trackers.swim;
+            let delta = s.last_dist as f32 - distance;
+            if delta > 0.0 {
+                s.motion += move_dir * (delta * 1.3 * power) * 0.12;
+            }
+            if s.motion.length() > cap {
+                s.motion = s.motion.normalize() * cap;
+            }
+            s.last_dist = distance.into();
+            let m = s.motion;
+            s.motion *= 0.9;
+            m
+        };
+        if let Some(p) = self.player.as_mut() {
+            let speed = m.length();
+            p.swimming = speed > 0.075;
+            p.sprinting = speed > 0.115;
+            p.velocity = WVec3::new(
+                p.velocity.x + f64::from(m.x),
+                p.velocity.y + f64::from(m.y),
+                p.velocity.z + f64::from(m.z),
+            );
+        }
+    }
+
+    /// `RoomTasksUtils.hasSwimFluid`: water or lava at the block.
+    fn visor_swim_fluid(&self, pos: [i32; 3]) -> bool {
+        use horizon_world::fluid::{FluidKind, FluidState};
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        self.pack.assets.registry.state(state).and_then(|s| FluidState::from_block(s).ok()).is_some_and(|f| {
+            matches!(f.kind(), FluidKind::Water | FluidKind::FlowingWater | FluidKind::Lava | FluidKind::FlowingLava)
+        })
     }
 }

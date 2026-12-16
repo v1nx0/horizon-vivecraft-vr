@@ -33,7 +33,8 @@ impl Game<'_> {
     /// The world's host allows the climbey items (`SERVER_ALLOWS_CLIMBEY`).
     // The integrated server trusts its owner's moves, as Vivecraft's server does with climbey on.
     fn vr_climbey_allowed(&self) -> bool {
-        self.has_singleplayer_server() || super::vr_net::server_allows_climbey()
+        !super::vr_settings::vr_settings().visor
+            && (self.has_singleplayer_server() || super::vr_net::server_allows_climbey())
     }
 
     /// Climb claws in hand `c` (0 main, 1 offhand).
@@ -69,7 +70,8 @@ pub(crate) fn vr_boots_reset() {
 
 /// The boots take the grips (`keyClimbeyJump`) while they are worn on the ground.
 pub(crate) fn vr_boots_take_grips() -> bool {
-    BOOTS.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    !super::vr_settings::vr_settings().visor
+        && BOOTS.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 impl Game<'_> {

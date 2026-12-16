@@ -263,9 +263,54 @@ pub fn draw_handles(
     })
 }
 
+/// `RenderGuiHelper.drawHandles` on a `w` x `h` meter quad: the drag bar, the resize square and,
+/// while resizing, the border, each `[centre x, centre y, width, height]` in meters from the
+/// quad's centre, y up.
+pub fn handle_quads(w: f32, h: f32, resizing: bool) -> Vec<[f32; 4]> {
+    let (hw, hh) = (w * 0.5, h * 0.5);
+    let bar_hw = w * 0.18;
+    let bar_hh = hh * 0.025;
+    let cy = -hh - hh * 0.04 - bar_hh;
+    let side = bar_hh * 1.3;
+    let left = bar_hw * 1.2;
+    let mut quads = vec![[0.0, cy, bar_hw * 2.0, bar_hh * 2.0], [left + side, cy, side * 2.0, side * 2.0]];
+    if resizing {
+        let t = hw * 0.012;
+        quads.extend([
+            [0.0, hh - t * 0.5, w, t],
+            [0.0, -hh + t * 0.5, w, t],
+            [-hw + t * 0.5, 0.0, t, h - 2.0 * t],
+            [hw - t * 0.5, 0.0, t, h - 2.0 * t],
+        ]);
+    }
+    quads
+}
+
+/// `drawHandles`' colour: idle, dragging, resizing.
+pub fn handle_rgba(active: Option<Handle>) -> [u8; 4] {
+    match active {
+        None => [190, 190, 190, 85],
+        Some(Handle::Drag) => [220, 220, 220, 110],
+        Some(Handle::Resize) => [120, 220, 255, 160],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vr_overlay_panel_handles_sit_under_the_quad() {
+        let q = handle_quads(1.5, 0.84375, false);
+        assert_eq!(q.len(), 2);
+        // The bar below the bottom edge, centred; the square right of it, same height.
+        assert!(q[0][0] == 0.0 && q[0][1] + q[0][3] * 0.5 < -0.84375 * 0.5);
+        assert!(q[1][0] - q[1][2] * 0.5 > q[0][2] * 0.5 && (q[1][1] - q[0][1]).abs() < 1e-6);
+        assert_eq!(handle_quads(1.5, 0.84375, true).len(), 6);
+        // Its hit strip covers the bar.
+        let v = 0.5 - q[0][1] / 0.84375;
+        assert!(on_drag_handle(Vec2::new(0.5, v), [1.0, 1.0], [0.0, 0.0, 1.0, 1.0]));
+    }
 
     const POSE: OverlayPose = OverlayPose {
         pos: Vec3::ZERO,

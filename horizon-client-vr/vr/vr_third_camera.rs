@@ -3,7 +3,7 @@
 //! The overlay's `camera.png` shows at the room camera while the camera draws. Repositioning holds
 //! it out along the main hand's laser (the stick moves it, as Visor's scroll does), the camera
 //! looking back at the hand and following it, until the trigger clicks.
-use super::vr_settings::{Mirror, vr_settings};
+use super::vr_settings::vr_settings;
 use glam::{Quat, Vec3};
 use std::f32::consts::PI;
 use std::sync::Mutex;
@@ -54,7 +54,7 @@ pub(crate) fn vr_third_camera_frame(trigger: bool, stick: f32) -> bool {
     let was = std::mem::replace(&mut st.trigger, trigger);
     let s = vr_settings();
     // `updateVisibility`: the third-person pass draws (Visor's third person or mixed reality).
-    let shown = s.visor && s.mirror != Mirror::FirstPerson;
+    let shown = s.visor && s.mirror.camera();
     let poses = horizon_vr::poses();
     if !shown || poses.is_none() {
         horizon_vr::set_camera_icon(None);
@@ -64,7 +64,7 @@ pub(crate) fn vr_third_camera_frame(trigger: bool, stick: f32) -> bool {
         st.swallow = trigger;
         return true;
     }
-    let aim = poses.and_then(|p| p.aim[0]);
+    let aim = poses.and_then(|p| p.aim[horizon_vr::cursor_hand()]);
     if let (Some((z, last)), Some(aim)) = (st.drag, aim) {
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32().min(0.1);

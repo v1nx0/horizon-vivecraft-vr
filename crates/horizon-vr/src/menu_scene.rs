@@ -16,6 +16,16 @@ pub enum Tex {
     VisorIcon,
     /// `main_menu.floor`, default `minecraft:textures/block/moss_block.png`, repeated.
     Floor,
+    /// `main_menu.panorama.*` (`VRMenuPanorama`): front, back, right, left, up, below.
+    Panorama(u8),
+    /// The end credits' void (`VREndVoid`): `textures/environment/end_sky.png` and
+    /// `textures/entity/end_portal.png` through Visor's `vr_end_portal` shader. Its vertices'
+    /// `rgba.xyz` is the world direction the shader maps the sky by.
+    EndPortal,
+    /// `textures/environment/end_sky.png`, for [`Tex::EndPortal`].
+    EndSky,
+    /// `textures/block/obsidian.png` (`VREndFloor`).
+    Obsidian,
 }
 
 /// How a batch blends over what is drawn.
@@ -62,6 +72,36 @@ impl Batch {
     }
 }
 
+/// `VRMenuPanorama.render`: a 100 m cube round the room origin, a picture on each face.
+pub fn panorama() -> Vec<Batch> {
+    const SIZE: f32 = 100.0;
+    let down = [0.0, -1.0, 0.0];
+    // (texture, origin, across, down), in `FACES`' order.
+    let faces: [(u8, [f32; 3], [f32; 3], [f32; 3]); 6] = [
+        (0, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], down),
+        (2, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0], down),
+        (1, [1.0, 1.0, 1.0], [-1.0, 0.0, 0.0], down),
+        (3, [0.0, 1.0, 1.0], [0.0, 0.0, -1.0], down),
+        (4, [0.0, 1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        (5, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+    ];
+    faces
+        .into_iter()
+        .map(|(tex, o, a, d)| {
+            // GL state as `DecoratorMainMenu` leaves it: depth on and written, blend, culling.
+            let mut b = Batch::new(Tex::Panorama(tex), Blend::Alpha, true, true);
+            b.cull = true;
+            let corner = |u: f32, v: f32| Vert {
+                pos: [0, 1, 2].map(|i| (o[i] + u * a[i] + v * d[i]) * SIZE - SIZE * 0.5),
+                uv: [u, v],
+                rgba: [1.0; 4],
+            };
+            b.quad([corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)]);
+            b
+        })
+        .collect()
+}
+
 /// `VRMenuFloor.render`: the play area (`width` x `length` metres, centred on the room origin)
 /// and a second one a metre bigger each side 5 mm below, moss repeated 4 times a metre, grey 128.
 pub fn floor(width: f32, length: f32) -> Batch {
@@ -78,9 +118,104 @@ pub fn floor(width: f32, length: f32) -> Batch {
     b
 }
 
+/// `VREndVoid.render`: a 200 m cube round `center` (room), turned `drift` radians about the
+/// world's Y; drawn over everything (`depthFunc(GL_ALWAYS)`, depth written, no blend or culling).
+/// `room_yaw` is the room's turn in the world (`Room::rotation`).
+pub fn end_void(center: glam::Vec3, drift: f32, room_yaw: f32) -> Batch {
+    const BOX: f32 = 100.0;
+    const CORNERS: [[f32; 3]; 8] = [
+        [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0],
+    ];
+    const FACES: [[usize; 4]; 6] = [[0, 1, 2, 3], [5, 4, 7, 6], [4, 0, 3, 7], [1, 5, 6, 2], [3, 2, 6, 7], [4, 5, 1, 0]];
+    let spin = glam::Quat::from_rotation_y(drift);
+    let to_room = glam::Quat::from_rotation_y(room_yaw).inverse();
+    let mut b = Batch::new(Tex::EndPortal, Blend::Opaque, false, true);
+    for face in FACES {
+        b.quad(face.map(|c| {
+            let world = spin * glam::Vec3::from_array(CORNERS[c]) * BOX;
+            Vert { pos: (center + to_room * world).to_array(), uv: [0.0; 2], rgba: [world.x, world.y, world.z, 1.0] }
+        }));
+    }
+    b
+}
+
+/// `VREndFloor.render`: an obsidian slab under the play area (`width` x `length` metres) a metre
+/// bigger each side and 0.6 m thick, one texture a metre, shaded 255 top, 190 sides, 140 bottom.
+pub fn end_floor(width: f32, length: f32) -> Batch {
+    const THICKNESS: f32 = 0.6;
+    let (x, z, y) = (width * 0.5 + 1.0, length * 0.5 + 1.0, -THICKNESS);
+    let mut b = Batch::new(Tex::Obsidian, Blend::Alpha, true, true);
+    let mut quad = |shade: f32, c: [([f32; 3], [f32; 2]); 4]| {
+        let g = shade / 255.0;
+        b.quad(c.map(|(pos, uv)| Vert { pos, uv, rgba: [g, g, g, 1.0] }));
+    };
+    let (t, w2, l2) = (THICKNESS, 2.0 * x, 2.0 * z);
+    quad(255.0, [([-x, 0.0, -z], [0.0, 0.0]), ([-x, 0.0, z], [0.0, l2]), ([x, 0.0, z], [w2, l2]), ([x, 0.0, -z], [w2, 0.0])]);
+    quad(140.0, [([-x, y, -z], [0.0, 0.0]), ([x, y, -z], [w2, 0.0]), ([x, y, z], [w2, l2]), ([-x, y, z], [0.0, l2])]);
+    quad(190.0, [([-x, 0.0, -z], [0.0, 0.0]), ([x, 0.0, -z], [w2, 0.0]), ([x, y, -z], [w2, t]), ([-x, y, -z], [0.0, t])]);
+    quad(190.0, [([x, 0.0, z], [0.0, 0.0]), ([-x, 0.0, z], [w2, 0.0]), ([-x, y, z], [w2, t]), ([x, y, z], [0.0, t])]);
+    quad(190.0, [([-x, 0.0, z], [0.0, 0.0]), ([-x, 0.0, -z], [l2, 0.0]), ([-x, y, -z], [l2, t]), ([-x, y, z], [0.0, t])]);
+    quad(190.0, [([x, 0.0, -z], [0.0, 0.0]), ([x, 0.0, z], [l2, 0.0]), ([x, y, z], [l2, t]), ([x, y, -z], [0.0, t])]);
+    b
+}
+
+/// `RenderEffectsHelper.renderInBlockEffect(alpha)`: black over the whole view. A small box round
+/// the head (`center`, room) stands in for Visor's screen quad: depth always, not written.
+pub fn veil(center: glam::Vec3, alpha: f32) -> Batch {
+    let mut b = Batch::new(Tex::White, Blend::Alpha, false, false);
+    if alpha <= 0.0 {
+        return b;
+    }
+    const H: f32 = 0.25;
+    let rgba = [0.0, 0.0, 0.0, alpha.min(1.0)];
+    for axis in 0..3 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        for side in [-H, H] {
+            b.quad([(-H, -H), (H, -H), (H, H), (-H, H)].map(|(a, c)| {
+                let mut d = [0.0; 3];
+                (d[axis], d[u], d[v]) = (side, a, c);
+                Vert { pos: (center + glam::Vec3::from_array(d)).to_array(), uv: [0.0; 2], rgba }
+            }));
+        }
+    }
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vr_end_void_carries_world_directions() {
+        let b = end_void(glam::Vec3::new(1.0, 2.0, 3.0), 0.0, std::f32::consts::FRAC_PI_2);
+        assert_eq!(b.verts.len(), 36);
+        // The room turned 90 degrees: a world corner lands turned back in the room, round the head.
+        let v = b.verts[0];
+        let world = glam::Vec3::new(v.rgba[0], v.rgba[1], v.rgba[2]);
+        let room = glam::Vec3::from_array(v.pos) - glam::Vec3::new(1.0, 2.0, 3.0);
+        assert!((glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) * room - world).length() < 1e-3);
+        assert!(!b.depth_test && b.depth_write);
+    }
+
+    #[test]
+    fn vr_end_floor_is_a_slab() {
+        let b = end_floor(2.0, 2.0);
+        assert_eq!(b.verts.len(), 36);
+        assert_eq!(b.verts[0].pos, [-2.0, 0.0, -2.0]);
+        assert_eq!(b.verts[2].uv, [4.0, 4.0]);
+        assert!(veil(glam::Vec3::ZERO, 0.0).verts.is_empty());
+    }
+
+    #[test]
+    fn vr_menu_panorama_faces_inward() {
+        for b in panorama() {
+            let [p0, p1, p2] = [0, 1, 2].map(|i| glam::Vec3::from_array(b.verts[i].pos));
+            let normal = (p1 - p0).cross(p2 - p0);
+            // Anticlockwise seen from the centre: the normal points at the origin.
+            assert!(normal.dot(-p0) > 0.0, "{:?}", b.tex);
+        }
+    }
 
     #[test]
     fn vr_menu_floor() {
@@ -110,7 +245,7 @@ pub fn set_texture(tex: Tex, rgba: Vec<u8>, size: [u32; 2]) {
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 const WGSL: &str = r#"
-struct U { view_proj: mat4x4<f32> };
+struct U { view_proj: mat4x4<f32>, time: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -122,6 +257,55 @@ struct V { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @loca
     let c = textureSample(tex, samp, v.uv) * v.rgba;
     if (c.a < 0.004) { discard; }
     return c;
+}
+"#;
+
+/// Visor's `vr_end_portal` shader (after Bradley Qu's MIT shader): the end sky and 15 end portal
+/// layers mapped by the world direction, `time.x` the shader game time.
+const END_WGSL: &str = r#"
+struct U { view_proj: mat4x4<f32>, time: vec4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+@group(1) @binding(0) var sky: texture_2d<f32>;
+@group(1) @binding(1) var portal: texture_2d<f32>;
+@group(1) @binding(2) var samp: sampler;
+struct V { @builtin(position) clip: vec4<f32>, @location(0) dir: vec3<f32> };
+@vertex fn vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) rgba: vec4<f32>) -> V {
+    return V(u.view_proj * vec4<f32>(pos, 1.0), rgba.xyz);
+}
+const PI: f32 = 3.14159265359;
+const COLORS = array<vec3<f32>, 16>(
+    vec3(0.022087, 0.098399, 0.110818), vec3(0.011892, 0.095924, 0.089485),
+    vec3(0.027636, 0.101689, 0.100326), vec3(0.046564, 0.109883, 0.114838),
+    vec3(0.064901, 0.117696, 0.097189), vec3(0.063761, 0.086895, 0.123646),
+    vec3(0.084817, 0.111994, 0.166380), vec3(0.097489, 0.154120, 0.091064),
+    vec3(0.106152, 0.131144, 0.195191), vec3(0.097721, 0.110188, 0.187229),
+    vec3(0.133516, 0.138278, 0.148582), vec3(0.070006, 0.243332, 0.235792),
+    vec3(0.196766, 0.142899, 0.214696), vec3(0.047281, 0.315338, 0.321970),
+    vec3(0.204675, 0.390010, 0.302066), vec3(0.080955, 0.314821, 0.661491),
+);
+const SCALE_TRANSLATE = mat3x3<f32>(0.5, 0.0, 0.25, 0.0, 0.5, 0.25, 0.0, 0.0, 1.0);
+fn end_portal_layer(layer: f32) -> mat3x3<f32> {
+    let translate = mat3x3<f32>(1.0, 0.0, 17.0 / layer, 0.0, 1.0, (2.0 + layer / 1.5) * (u.time.x * 1.5), 0.0, 0.0, 1.0);
+    let s = (4.5 - layer / 4.0) * 2.0;
+    return mat3x3<f32>(s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 1.0) * translate * SCALE_TRANSLATE;
+}
+fn proj_3d_to_2d(d: vec3<f32>) -> vec3<f32> {
+    let xz = normalize(d.xz);
+    let x = select(2.0 * PI - acos(xz.x), acos(xz.x), xz.y > 0.0) / PI * 2.0;
+    return vec3(x, acos(clamp(d.y, -1.0, 1.0)) / PI * 2.0, 1.0);
+}
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    let n = normalize(v.dir);
+    var color = textureSample(sky, samp, proj_3d_to_2d(n).xy).rgb * COLORS[0];
+    for (var i = 0; i < 15; i++) {
+        let layer = f32(i) + 1.0;
+        let a = radians((layer * layer * 4321.0 + layer * 9.0) * 2.0);
+        // matrix.glsl's mat2_rotate_z, widened to a mat3.
+        let r = mat3x3<f32>(cos(a), -sin(a), 0.0, sin(a), cos(a), 0.0, 0.0, 0.0, 1.0);
+        let p = proj_3d_to_2d(r * n);
+        color += textureSample(portal, samp, (p * end_portal_layer(layer)).xy).rgb * COLORS[i];
+    }
+    return vec4(color, 1.0);
 }
 "#;
 
@@ -138,6 +322,10 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     pipelines: std::collections::HashMap<(Blend, bool, bool, bool), wgpu::RenderPipeline>,
     textures: std::collections::HashMap<Tex, wgpu::BindGroup>,
+    views: std::collections::HashMap<Tex, wgpu::TextureView>,
+    /// [`Tex::EndPortal`]'s pipeline (opaque, depth always and written, no culling), its
+    /// texture layout, and its textures once both are loaded.
+    end: (wgpu::RenderPipeline, wgpu::BindGroupLayout, Option<wgpu::BindGroup>),
     /// The [`GENERATION`] of the pack textures uploaded.
     uploaded: u64,
     uniforms: [(wgpu::Buffer, wgpu::BindGroup); 2],
@@ -155,7 +343,7 @@ impl Renderer {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -198,7 +386,7 @@ impl Renderer {
         let uniforms = [0, 1].map(|_| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: 64,
+                size: 80,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -209,6 +397,7 @@ impl Renderer {
             });
             (buffer, group)
         });
+        let end = end_pipeline(device, &u_layout);
         Self {
             module,
             layout,
@@ -216,6 +405,8 @@ impl Renderer {
             sampler,
             pipelines: Default::default(),
             textures: Default::default(),
+            views: Default::default(),
+            end,
             uploaded: 0,
             uniforms,
             vertices: None,
@@ -254,6 +445,18 @@ impl Renderer {
             ],
         });
         self.textures.insert(tex, group);
+        self.views.insert(tex, view);
+        if let (Some(sky), Some(portal)) = (self.views.get(&Tex::EndSky), self.views.get(&Tex::EndPortal)) {
+            self.end.2 = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.end.1,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(sky) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(portal) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            }));
+        }
     }
 
     /// The built-in textures once, and the game's pack ones as they change.
@@ -334,13 +537,15 @@ impl Renderer {
         })
     }
 
-    /// Draws `batches` into each eye's `targets` (FORMAT, cleared black), seen from `view_proj`.
+    /// Draws `batches` into each eye's `targets` (FORMAT, cleared black), seen from `view_proj`;
+    /// `time` is the end portal's shader game time.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         targets: [&wgpu::Texture; 2],
         view_proj: [glam::Mat4; 2],
+        time: f32,
         batches: &[Batch],
     ) {
         self.upload(device, queue);
@@ -357,7 +562,10 @@ impl Renderer {
         let vertex_buffer = self.vertices.clone().expect("made above");
         queue.write_buffer(&vertex_buffer, 0, bytes);
         for k in 0..2 {
-            queue.write_buffer(&self.uniforms[k].0, 0, bytemuck::cast_slice(&view_proj[k].to_cols_array()));
+            let mut u = [0.0f32; 20];
+            u[..16].copy_from_slice(&view_proj[k].to_cols_array());
+            u[16] = time;
+            queue.write_buffer(&self.uniforms[k].0, 0, bytemuck::cast_slice(&u));
         }
         let size = targets[0].size();
         if self.depth.as_ref().is_none_or(|d| d.size() != size) {
@@ -372,7 +580,7 @@ impl Renderer {
                 view_formats: &[],
             }));
         }
-        for b in batches {
+        for b in batches.iter().filter(|b| b.tex != Tex::EndPortal) {
             self.pipeline(device, (b.blend, b.depth_test, b.depth_write, b.cull));
         }
         let depth = self.depth.as_ref().expect("made above").create_view(&Default::default());
@@ -401,9 +609,18 @@ impl Renderer {
             for b in batches {
                 let n = b.verts.len() as u32;
                 // A pack texture not loaded: Visor skips the sprite (`sunSprite() == null`).
+                if b.tex == Tex::EndPortal {
+                    if n > 0 && let Some(group) = &self.end.2 {
+                        pass.set_pipeline(&self.end.0);
+                        pass.set_bind_group(1, group, &[]);
+                        pass.draw(at..at + n, 0..1);
+                    }
+                    at += n;
+                    continue;
+                }
                 let group = match b.tex {
-                    Tex::Sun | Tex::Moon | Tex::Floor | Tex::Glow | Tex::VisorIcon => self.textures.get(&b.tex),
                     Tex::White => Some(&white),
+                    _ => self.textures.get(&b.tex),
                 };
                 if n > 0 && let Some(group) = group {
                     pass.set_pipeline(&self.pipelines[&(b.blend, b.depth_test, b.depth_write, b.cull)]);
@@ -420,4 +637,88 @@ impl Renderer {
 /// An eye's projection for a symmetric field of view (`tan` of its half-angles), depth 0..1.
 pub fn projection(tan_x: f32, tan_y: f32) -> glam::Mat4 {
     glam::Mat4::perspective_rh(2.0 * tan_y.atan(), tan_x / tan_y, 0.05, 2000.0)
+}
+
+/// [`Tex::EndPortal`]'s pipeline and its texture layout (end sky, end portal, sampler).
+fn end_pipeline(device: &wgpu::Device, u_layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, Option<wgpu::BindGroup>) {
+    let texture = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            texture(0),
+            texture(1),
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(u_layout), Some(&tex_layout)],
+        immediate_size: 0,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Horizon VR end portal"),
+        source: wgpu::ShaderSource::Wgsl(END_WGSL.into()),
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Horizon VR end portal"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vert>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4],
+            })],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    (pipeline, tex_layout, None)
+}
+
+/// `RenderSystem.setShaderGameTime(time, partial)` for Visor's end credits' portal clock.
+pub fn end_portal_time(portal_ticks: f32) -> f32 {
+    (portal_ticks.rem_euclid(24000.0)) / 24000.0
+}
+
+#[cfg(test)]
+#[test]
+fn vr_end_portal_shader_parses() {
+    for src in [END_WGSL, WGSL] {
+        let module = naga::front::wgsl::parse_str(src).expect("WGSL parses");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .expect("WGSL validates");
+    }
 }

@@ -3,8 +3,9 @@
 //! that hand's wheel, a Visor overlay screen of 480 x 270 GUI px over a 1.5 m quad, placed 0.6 m
 //! out from the hand facing the head; the hand's laser picks a slice and the slot follows.
 //!
-//! The wheel is drawn as GUI into the HUD picture (Visor's textures, the items and their
-//! decorations, the name) and shown from there as its own quad (`horizon_vr::set_wheels`).
+//! Each wheel is drawn as GUI into its own 1920 x 1080 overlay screen (Visor's textures, the
+//! items and their decorations, the name; `take_wheel_batches`) and shown as its own quad
+//! (`horizon_vr::set_wheels`).
 use super::Game;
 use glam::{Quat, Vec3};
 use horizon_client::hud::HudBatch;
@@ -24,9 +25,6 @@ const NAME_BACKGROUND: u32 = 0x8000_0000;
 const SCREEN: [f32; 2] = [480.0, 270.0];
 const QUAD: f32 = 1.5;
 const PX_PER_M: f32 = SCREEN[0] / QUAD;
-/// The part of the overlay screen the wheel draws in, around its centre (GUI px): wide enough for
-/// a long name, tall enough for the slot numbers and the name under them.
-const HALF: [i32; 2] = [120, SIZE / 2 + NUMBERS_DIFF + NAME_GAP + 8 + NAME_PAD_Y + 2];
 const SECTOR_HALF: f32 = PI / 8.0;
 const STICKY_RADIUS: f32 = 8.0;
 /// `HapticFeedback`.
@@ -100,6 +98,21 @@ impl Default for Task {
 
 static TASK: Mutex<Option<Task>> = Mutex::new(None);
 
+/// The wheels' own GUI batches this frame, for `Frame::vr_wheels`.
+static WHEEL_BATCHES: Mutex<[Option<HudBatch>; horizon_vr::CANVASES]> = Mutex::new([const { None }; horizon_vr::CANVASES]);
+
+/// This frame's picture and place of another overlay screen (`horizon_vr::SETTINGS_CANVAS`...).
+pub(crate) fn show_canvas(canvas: usize, shown: Option<(HudBatch, horizon_vr::Wheel)>) {
+    let (batch, at) = shown.unzip();
+    horizon_vr::set_canvas(canvas, at);
+    WHEEL_BATCHES.lock().unwrap_or_else(|e| e.into_inner())[canvas] = batch;
+}
+
+/// Takes this frame's overlay screen batches (the wheels first).
+pub(crate) fn take_wheel_batches() -> [Option<HudBatch>; horizon_vr::CANVASES] {
+    std::mem::take(&mut *WHEEL_BATCHES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn task<T>(f: impl FnOnce(&mut Task) -> T) -> T {
     f(TASK.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
 }
@@ -109,15 +122,29 @@ pub(crate) fn vr_hotbar_reset() {
     horizon_vr::set_wheels([None, None]);
 }
 
-/// `VRServerSettings.isTwoHandedVR`: a server without Visor (`joinedDedicatedServer`) has it
-/// off, and no server Horizon joins (its own included) speaks Visor's protocol.
-fn two_handed() -> bool {
-    false
+/// `VRServerSettings.isTwoHandedVR`: off on a server without Visor (`joinedDedicatedServer`).
+pub(super) fn two_handed() -> bool {
+    super::vr_settings::vr_settings().visor
+        && super::visor_net::server_supports_visor()
+        && super::visor_net::server_settings().two_handed
 }
 
 /// `VRLocalPlayer.getOffhandSlot`.
 pub(crate) fn vr_offhand_slot() -> i32 {
     task(|t| t.slot_offhand)
+}
+
+// VRLocalPlayerImpl.setOffhandSlot accepts the empty sentinel or a hotbar slot.
+fn valid_offhand_slot(slot: i32) -> bool {
+    slot == NOT_SELECTED || (0..9).contains(&slot)
+}
+
+#[test]
+fn vr_visor_two_handed_offhand_slot_bounds() {
+    assert!(valid_offhand_slot(NOT_SELECTED));
+    assert!(valid_offhand_slot(8));
+    assert!(!valid_offhand_slot(9));
+    assert!(!valid_offhand_slot(-2));
 }
 
 /// Visor takes the grips (`GameActionHotBar`: the grip on Touch controllers) for the wheels.
@@ -224,9 +251,12 @@ impl Game<'_> {
         }
         let pad = horizon_vr::pad();
         // `GameActionHotBar`: the grips (the pad's bumpers, before any hand swap).
-        // The handheld camera and the climbing boots keep the grips they hold.
+        // A hand grabbing the camera keeps its grip.
         let free = !super::vr_camera::vr_camera_touched() && !super::vr_climb_claws::vr_boots_take_grips();
-        let input = [free && pad.is_some_and(|p| p.right_bumper), free && pad.is_some_and(|p| p.left_bumper)];
+        let input = [
+            free && pad.is_some_and(|p| p.right_bumper),
+            free && pad.is_some_and(|p| p.left_bumper),
+        ];
         let selected_now = self.selected as i32;
         let mut select = None;
         let enable = |o: &mut Overlay, hand: usize| {
@@ -243,14 +273,30 @@ impl Game<'_> {
             o.enabled = true;
             o.disabled.clear();
         };
+        let server_offhand = super::visor_net::take_offhand_slot();
+        // A hand pointing at an overlay is no world hand: it shows no wheel.
+        let gui = [0, 1].map(|h| self.visor_gui_hand(h));
         task(|t| {
             t.running = true;
             if t.reset || selected_now != t.slot_main {
                 t.slot_main = selected_now;
                 t.reset = false;
             }
+            // `setOffhandSlot` (the server's `OFFHAND_SLOT`).
+            if let Some(slot) = server_offhand.filter(|s| valid_offhand_slot(*s) && *s != t.slot_offhand) {
+                t.slot_offhand = slot;
+                t.slot_main_back = NULL;
+                t.slot_offhand_back = NULL;
+                if t.slot_main == t.slot_offhand {
+                    // handleSlotCollision(MAIN, false)
+                    t.slot_main = if t.slot_offhand == 8 { 0 } else { t.slot_offhand + 1 };
+                    select = Some(t.slot_main);
+                }
+            }
             // OFFHAND
-            if two_handed() {
+            if gui[1] {
+                t.overlays[1].enabled &= !two_handed();
+            } else if two_handed() {
                 if input[1] && !t.pressed[1] {
                     horizon_vr::haptic(1, HOTBAR_SHOW);
                     enable(&mut t.overlays[1], 1);
@@ -280,6 +326,10 @@ impl Game<'_> {
                 }
             }
             // MAIN HAND
+            if gui[0] {
+                t.overlays[0].enabled = false;
+                return;
+            }
             if input[0] && !t.pressed[0] {
                 horizon_vr::haptic(0, HOTBAR_SHOW);
                 enable(&mut t.overlays[0], 0);
@@ -313,21 +363,26 @@ impl Game<'_> {
         if let Some(s) = select.and_then(|s| usize::try_from(s).ok())
             && s != self.selected
         {
-            self.hotbar_presses.push(s);
+            if two_handed() {
+                // TaskHotBar.handleSlotCollision moves the main hand in the same tick.
+                self.selected = s;
+            } else {
+                self.hotbar_presses.push(s);
+            }
         }
     }
 
     /// Each shown wheel's frame: `onPreRender` (the laser picks a slice), the disabled slices of
-    /// `onRender`, then `renderRadialImage` into the HUD picture, and the wheel's quad.
+    /// `onRender`, then `renderRadialImage` into the wheel's own GUI batch, and the wheel's quad.
+    /// `batch` is the HUD's, for its glint colour and game time.
     pub(crate) fn vr_hotbar_draw(&mut self, batch: &mut HudBatch) {
         let Some(poses) = horizon_vr::poses() else {
             horizon_vr::set_wheels([None, None]);
             return;
         };
         let head = poses.hmd.translation();
-        let (w, h) = (batch.width as i32, batch.height as i32);
-        let half = [HALF[0].min(w / 4), HALF[1].min(h / 2)];
         let mut wheels = [None, None];
+        let mut batches = [None, None];
         for hand in 0..2 {
             if !task(|t| t.overlays[hand].enabled) {
                 continue;
@@ -356,24 +411,67 @@ impl Game<'_> {
                     t.overlays[hand].disabled.clear();
                 }
             });
-            // Main left of the middle, offhand right: each in its own part of the picture.
-            let cx = if hand == 0 { w / 2 - half[0] } else { w / 2 + half[0] };
-            let cy = h / 2;
-            self.vr_hotbar_paint(batch, hand, cx - SIZE / 2, cy - SIZE / 2);
-            let (x0, y0) = (cx - half[0], cy - half[1]);
-            wheels[hand] = Some(horizon_vr::Wheel {
-                rect: [
-                    x0 as f32 / w as f32,
-                    y0 as f32 / h as f32,
-                    (2 * half[0]) as f32 / w as f32,
-                    (2 * half[1]) as f32 / h as f32,
-                ],
-                centre,
-                turn,
-                size: [(2 * half[0]) as f32 / PX_PER_M, (2 * half[1]) as f32 / PX_PER_M],
-            });
+            // The overlay screen's own GUI (1920 x 1080 at scale 4: 480 x 270), the wheel in its
+            // middle (`VROverlayRadialSelector.onRender`).
+            let mut own = HudBatch::scratch(horizon_vr::WHEEL_PX);
+            own.glint_colour = batch.glint_colour;
+            own.game_time = batch.game_time;
+            let (w, h) = (own.width as i32, own.height as i32);
+            self.vr_hotbar_paint(&mut own, hand, w / 2 - SIZE / 2, h / 2 - SIZE / 2);
+            // `RenderGuiHelper.renderOverlayQuad`'s lit path: the quad times the lightmap.
+            if let Some(tint) = self.vr_hotbar_light(poses, centre) {
+                let start = own.vertices.len();
+                own.sprite_scaled(&self.gui.atlas, "horizon/white", 0.0, 0.0, w as f32, h as f32, tint);
+                own.blend_since(start, horizon_client::hud::Blend::Vignette);
+            }
+            wheels[hand] = Some(horizon_vr::Wheel { centre, turn, size: [QUAD, QUAD * SCREEN[1] / SCREEN[0]] });
+            batches[hand] = Some(own);
         }
         horizon_vr::set_wheels(wheels);
+        let [main, offhand] = batches;
+        let mut all = WHEEL_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        all[0] = main;
+        all[1] = offhand;
+    }
+
+    /// [`Self::vr_overlay_light`] as the `Vignette` colour that darkens to it (ABGR).
+    fn vr_hotbar_light(&self, poses: horizon_vr::Poses, centre: Vec3) -> Option<u32> {
+        let [r, g, b] = self.vr_overlay_light(poses, centre, 8)?.map(|c| 255 - u32::from(c));
+        Some(0xFF00_0000 | b << 16 | g << 8 | r)
+    }
+
+    /// The light Visor's menu panel, HUD, keyboard, chat, buttons and HUD pieces are drawn with.
+    pub(in crate::game) fn vr_overlay_lights(&self) {
+        use horizon_vr::Lit;
+        let Some(poses) = horizon_vr::poses() else { return };
+        let lights = horizon_vr::lit_overlays()
+            .into_iter()
+            .filter_map(|(of, at)| {
+                // `DEPTH_OVERLAY_MIN_LIGHT`, else `minShaderLight`.
+                let floor = if matches!(of, Lit::Depth(_)) { 4 } else { 8 };
+                Some((of, self.vr_overlay_light(poses, at, floor)?.map(|c| f32::from(c) / 255.0)))
+            })
+            .collect();
+        horizon_vr::set_overlay_lights(lights);
+    }
+
+    /// The light a Visor overlay at `centre` (room) is drawn with (`supportsLight`): the lightmap
+    /// at its block, the head's when it is inside a solid block, with block light at least
+    /// `floor`. Nothing when it is full bright, or a shader pack is on (Visor's unlit path).
+    fn vr_overlay_light(&self, poses: horizon_vr::Poses, centre: Vec3, floor: usize) -> Option<[u8; 3]> {
+        let renderer = self.renderer.as_ref().filter(|r| r.native_pack_name().is_none())?;
+        let guard = super::vr_player::vr_player();
+        let data = guard.as_ref().filter(|v| v.placed)?.data(poses);
+        let block = |p: [f64; 3]| p.map(|v| v.floor() as i32);
+        let head = block(data.hmd_pos());
+        let solid = |b: [i32; 3]| self.state_suffocating(self.world.block(b[0], b[1], b[2]));
+        let at = block(data.room.to_world(centre));
+        let at = if solid(at) || self.visor_in_block(data.hmd_pos()) { head } else { at };
+        let packed = self.world.light(at[0], at[1], at[2]);
+        let (b, s) = (usize::from(packed & 15).max(floor), usize::from(packed >> 4));
+        let i = (s * 16 + b) * 4;
+        let light = [0, 1, 2].map(|k| renderer.lightmap_pixels[i + k]);
+        (light != [255; 3]).then_some(light)
     }
 
     /// `VROverlayHotBar.renderRadialImage` at `(x, y)`, 98 px.

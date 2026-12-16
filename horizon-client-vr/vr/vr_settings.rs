@@ -5,7 +5,7 @@
 use horizon_hooks::pages::{Act, Label, Page, Place, Row};
 use horizon_hooks::settings::Store;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// `VRSettings.FreeMove` (the ones a standing player picks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,7 @@ pub(crate) struct VrSettings {
     pub jump: bool,
     pub sneak: bool,
     pub climb: bool,
+    pub room_climb: bool,
     pub swim: bool,
     pub row: bool,
     pub crawl: bool,
@@ -41,6 +42,10 @@ pub(crate) struct VrSettings {
     pub seated: bool,
     /// `reverseHands`: left-handed.
     pub reverse_hands: bool,
+    /// Visor's `vrPlayMode`: 0 disabled, 1 enabled, 2 world only (`horizon_vr::set_play_mode`).
+    pub play_mode: u8,
+    /// Visor's `defaultVrBody`: `full_body`, else `hands_only`.
+    pub full_body: bool,
     /// `displayMirrorMode`: what the desktop window shows.
     pub mirror: Mirror,
     /// Full-body trackers sent over OSC (`OSCTrackerReceiver`, port `oscTrackerPort` 9000).
@@ -93,6 +98,11 @@ pub(crate) struct VrSettings {
     pub keyboard_layouts: u16,
     pub keyboard_auto_layout: bool,
     pub self_shadow: bool,
+    /// Visor's `gui.settings_text_scale`, `rendering.graphics_api` (AUTO, OPENGL, VULKAN) and
+    /// `rendering.scaling_filter` (LANCZOS, MITCHELL, BILINEAR).
+    pub settings_text_scale: f32,
+    pub graphics_api: u8,
+    pub scaling_filter: u8,
     pub body_haptics: bool,
     pub mirror_eye_right: bool,
     pub hotbar_center_radius: f32,
@@ -101,6 +111,14 @@ pub(crate) struct VrSettings {
     pub compatible_look_direction: bool,
     pub auto_sprint: bool,
     pub sprint_threshold: f32,
+    /// Visor's `treadmill.enabled` / `treadmill.speed_scale`.
+    pub treadmill_enabled: bool,
+    pub treadmill_speed_scale: f32,
+    /// Visor's `fbt` / `hand_tracking`: body trackers and finger tracking, sent to the server.
+    pub fbt: bool,
+    pub hand_tracking: bool,
+    /// Visor's movement `mode`: Teleport (else Controller), the server may override it.
+    pub movement_teleport: bool,
     pub room_dismount_vehicle: bool,
     pub room_consume: bool,
     /// Visor's eye effects: `low_health_indicator`, `hit_indicator`, `freeze`, `pumpkin`.
@@ -173,6 +191,41 @@ pub(crate) enum Mirror {
     ThirdPerson,
     /// `MIXED_REALITY`: the camera's picture, and beside it its foreground on green (for keying).
     MixedReality,
+    /// `OFF`: a black window.
+    Off,
+    /// `GUI`: the game's own picture.
+    Gui,
+    /// `CROPPED`: the mirror eye, 15% cut off each side.
+    Cropped,
+    /// `SINGLE`: the whole mirror eye.
+    Single,
+    /// `DUAL`: both eyes side by side.
+    Dual,
+}
+
+impl Mirror {
+    /// Vivecraft's and Visor's `MirrorMode` order (the settings cycle), with its saved name.
+    const ALL: [(Self, &'static str); 8] = [
+        (Self::Off, "OFF"),
+        (Self::Gui, "GUI"),
+        (Self::Cropped, "CROPPED"),
+        (Self::Single, "SINGLE"),
+        (Self::Dual, "DUAL"),
+        (Self::FirstPerson, "FIRST_PERSON"),
+        (Self::ThirdPerson, "THIRD_PERSON"),
+        (Self::MixedReality, "MIXED_REALITY"),
+    ];
+    fn step(self, by: usize) -> Self {
+        let i = Self::ALL.iter().position(|(m, _)| *m == self).unwrap_or(5);
+        Self::ALL[(i + by) % Self::ALL.len()].0
+    }
+    fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(m, _)| *m == self).map_or("FIRST_PERSON", |(_, n)| n)
+    }
+    /// The room camera's modes.
+    pub(crate) fn camera(self) -> bool {
+        matches!(self, Self::ThirdPerson | Self::MixedReality)
+    }
 }
 
 impl Default for VrSettings {
@@ -186,6 +239,7 @@ impl Default for VrSettings {
             jump: true,
             sneak: true,
             climb: true,
+            room_climb: true,
             swim: true,
             row: true,
             crawl: true,
@@ -197,7 +251,9 @@ impl Default for VrSettings {
             camera_fov: 70.0,
             seated: false,
             reverse_hands: false,
-            mirror: Mirror::FirstPerson,
+            play_mode: 1,
+            full_body: false,
+            mirror: Mirror::Cropped,
             osc_trackers: false,
             debug_device_axes: false,
             debug_player_axes: false,
@@ -228,6 +284,9 @@ impl Default for VrSettings {
             keyboard_layouts: 1,
             keyboard_auto_layout: true,
             self_shadow: true,
+            settings_text_scale: 0.85,
+            graphics_api: 0,
+            scaling_filter: 0,
             body_haptics: false,
             mirror_eye_right: false,
             hotbar_center_radius: 50.0,
@@ -236,6 +295,11 @@ impl Default for VrSettings {
             compatible_look_direction: true,
             auto_sprint: true,
             sprint_threshold: 0.9,
+            treadmill_enabled: false,
+            treadmill_speed_scale: 1.0,
+            fbt: false,
+            hand_tracking: false,
+            movement_teleport: false,
             room_dismount_vehicle: true,
             room_consume: true,
             low_health_indicator: true,
@@ -253,7 +317,55 @@ impl Default for VrSettings {
 
 static SETTINGS: Mutex<Option<VrSettings>> = Mutex::new(None);
 
+/// Visor's main menu options (`main_menu.*`, file only, as in Visor): the scene, the panorama's
+/// pictures (front, back, right, left, up, below) and the floor's, as resource ids.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MenuScene {
+    pub panorama: bool,
+    pub faces: [String; 6],
+    pub floor: String,
+}
+
+impl Default for MenuScene {
+    fn default() -> Self {
+        Self {
+            panorama: false,
+            faces: ["front", "back", "right", "left", "up", "below"]
+                .map(|f| format!("visor:textures/mainmenu/panorama_{f}.png")),
+            floor: "minecraft:textures/block/moss_block.png".into(),
+        }
+    }
+}
+
+static MENU_SCENE: Mutex<Option<MenuScene>> = Mutex::new(None);
+
+pub(crate) fn menu_scene() -> MenuScene {
+    MENU_SCENE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// The `MenuScene` keys (`mainMenuScene`, `panoramaFront`..., `mainMenuFloor`).
+const PANORAMA_KEYS: [&str; 6] =
+    ["panoramaFront", "panoramaBack", "panoramaRight", "panoramaLeft", "panoramaUp", "panoramaBelow"];
+
 /// The settings now.
+/// `VRPlayMode`, in its order.
+pub(crate) const PLAY_MODES: [&str; 3] = ["DISABLED", "ENABLED", "WORLD_ONLY"];
+
+/// The mirror's next mode; the caller saves.
+pub(crate) fn next_mirror() {
+    change(|s| s.mirror = s.mirror.step(1));
+}
+
+pub(crate) fn set_full_body(full: bool) {
+    change(|s| s.full_body = full);
+}
+
+/// `VisorState.setVrPlayMode`; the caller saves.
+pub(crate) fn set_play_mode(mode: u8) {
+    change(|s| s.play_mode = mode);
+    horizon_vr::set_play_mode(mode);
+}
+
 pub(crate) fn vr_settings() -> VrSettings {
     SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default()
 }
@@ -269,17 +381,32 @@ fn change(f: impl FnOnce(&mut VrSettings)) {
 
 /// What the `horizon_vr` crate reads itself.
 fn push(s: VrSettings) {
+    // Visor keeps each overlay's YAML in config/visor/overlays/built_in/visor.
+    static OVERLAY_DIR: std::sync::Once = std::sync::Once::new();
+    OVERLAY_DIR.call_once(|| {
+        horizon_vr::set_overlay_dir(
+            horizon_client::logging::player_dir().join("config/visor/overlays/built_in/visor"),
+        );
+        // `VRActionSet`'s files: config/visor/controls/<set>.json.
+        horizon_vr::visor_input::set_dir(horizon_client::logging::player_dir().join("config/visor/controls"));
+    });
     // Seated keeps the HUD where the player chose (wrist by default), not in the middle of the view.
     horizon_vr::set_hud_head(s.hud_head);
+    horizon_vr::set_visor_hud(s.visor);
     horizon_vr::set_reverse_hands(s.reverse_hands);
     horizon_vr::set_mirror_mode(match s.mirror {
         Mirror::FirstPerson => 0,
         Mirror::ThirdPerson => 1,
         Mirror::MixedReality => 2,
+        Mirror::Off => 3,
+        Mirror::Gui => 4,
+        Mirror::Cropped => 5,
+        Mirror::Single => 6,
+        Mirror::Dual => 7,
     });
     // Visor's third person and mixed reality: a camera fixed in the room (`thirdPersonCameraPos`,
     // `..Rotation`), at the mode's FOV.
-    let visor_third = s.visor && s.mirror != Mirror::FirstPerson;
+    let visor_third = s.visor && s.mirror.camera();
     horizon_vr::set_room_camera(visor_third.then(|| room_camera(&s)));
     horizon_vr::set_camera_fov(match s.mirror {
         Mirror::ThirdPerson if s.visor => s.third_person_fov,
@@ -381,6 +508,7 @@ impl Store for Lines {
                 "realisticJump" => flag(&mut s.jump),
                 "realisticSneak" => flag(&mut s.sneak),
                 "realisticClimb" => flag(&mut s.climb),
+                "roomClimb" => flag(&mut s.room_climb),
                 "realisticSwim" => flag(&mut s.swim),
                 "realisticRow" => flag(&mut s.row),
                 "allowCrawling" => flag(&mut s.crawl),
@@ -403,8 +531,37 @@ impl Store for Lines {
                 "hotbarSlotNumbers" => flag(&mut s.hotbar_slot_numbers),
                 "selfShadow" => flag(&mut s.self_shadow),
                 "keyboardAutoLayout" => flag(&mut s.keyboard_auto_layout),
+                "treadmillEnabled" => flag(&mut s.treadmill_enabled),
+                "fbtEnabled" => flag(&mut s.fbt),
+                "handTrackingEnabled" => flag(&mut s.hand_tracking),
+                "movementMode" => s.movement_teleport = value.eq_ignore_ascii_case("TELEPORT"),
+                "treadmillSpeedScale" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.treadmill_speed_scale = v.clamp(0.25, 3.0);
+                    }
+                }
                 "keyboardLayoutsRaw" => s.keyboard_layouts = super::vr_keyboard::parse_layouts(value),
+                "mainMenuScene" | "mainMenuFloor" | "panoramaFront" | "panoramaBack" | "panoramaRight"
+                | "panoramaLeft" | "panoramaUp" | "panoramaBelow" => {
+                    let mut lock = MENU_SCENE.lock().unwrap_or_else(|e| e.into_inner());
+                    let m = lock.get_or_insert_with(MenuScene::default);
+                    match key {
+                        "mainMenuScene" => m.panorama = value.eq_ignore_ascii_case("PANORAMA"),
+                        "mainMenuFloor" => m.floor = value.to_string(),
+                        face => {
+                            let i = PANORAMA_KEYS.iter().position(|k| *k == face).expect("matched above");
+                            m.faces[i] = value.to_string();
+                        }
+                    }
+                }
                 "bodyHaptics" => flag(&mut s.body_haptics),
+                "settingsTextScale" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        s.settings_text_scale = TEXT_SCALES[nearest(&TEXT_SCALES, v)];
+                    }
+                }
+                "graphicsApi" => s.graphics_api = GRAPHICS_APIS.iter().position(|k| *k == value).unwrap_or(0) as u8,
+                "scalingFilter" => s.scaling_filter = SCALING_FILTERS.iter().position(|k| *k == value).unwrap_or(0) as u8,
                 "thirdPersonFov" => {
                     if let Ok(v) = value.parse::<f32>() {
                         s.third_person_fov = v.round().clamp(0.0, 150.0);
@@ -502,12 +659,13 @@ impl Store for Lines {
                 }
                 // 0.4 betas kept ImmersiveMC here; it has its own file now (`vr_immersive_settings`).
                 "immersiveMC" if on(value) == Some(true) => super::vr_immersive_settings::install(),
+                "defaultVrBody" => s.full_body = value == "full_body",
+                "vrPlayMode" => {
+                    s.play_mode = PLAY_MODES.iter().position(|n| *n == value).unwrap_or(1) as u8;
+                    horizon_vr::set_play_mode(s.play_mode);
+                }
                 "displayMirrorMode" => {
-                    s.mirror = match value {
-                        "THIRD_PERSON" => Mirror::ThirdPerson,
-                        "MIXED_REALITY" => Mirror::MixedReality,
-                        _ => Mirror::FirstPerson,
-                    }
+                    s.mirror = Mirror::ALL.iter().find(|(_, n)| *n == value).map_or(Mirror::FirstPerson, |(m, _)| *m)
                 }
                 _ => {}
             }
@@ -530,12 +688,16 @@ impl Store for Lines {
         line("vr.roomJumpThreshold", &s.room_jump_threshold.to_string());
         line("vr.swingSpeedThreshold", &s.swing_speed_threshold.to_string());
         line("vr.rotationMode", s.rotation_mode.key());
+        line("vr.movementMode", if s.movement_teleport { "TELEPORT" } else { "CONTROLLER" });
         line("vr.rotationFlyMode", s.rotation_fly_mode.key());
         line("vr.smoothSensitivity", &s.smooth_sensitivity.to_string());
         line("vr.hotbarCenterRadius", &s.hotbar_center_radius.to_string());
         line("vr.hotbarHysteresis", &s.hotbar_hysteresis.to_string());
         line("vr.renderScale", &s.render_scale.to_string());
         line("vr.thirdPersonFov", &s.third_person_fov.to_string());
+        line("vr.settingsTextScale", &s.settings_text_scale.to_string());
+        line("vr.graphicsApi", GRAPHICS_APIS[usize::from(s.graphics_api).min(2)]);
+        line("vr.scalingFilter", SCALING_FILTERS[usize::from(s.scaling_filter).min(2)]);
         line("vr.mirrorEye", if s.mirror_eye_right { "RIGHT" } else { "LEFT" });
         line("vr.thirdPersonCameraPos", &joined(&s.third_person_camera_pos));
         line("vr.thirdPersonCameraRotation", &joined(&s.third_person_camera_rot));
@@ -543,7 +705,14 @@ impl Store for Lines {
         line("vr.mixedRealityKeyColor", &joined(&s.mr_key_color.map(f32::from)));
         line("vr.mixedRealityAspectRatio", &s.mr_aspect.to_string());
         line("vr.keyboardLayoutsRaw", &super::vr_keyboard::layout_names(s.keyboard_layouts));
+        let m = menu_scene();
+        line("vr.mainMenuScene", if m.panorama { "PANORAMA" } else { "SKY" });
+        for (key, path) in PANORAMA_KEYS.iter().zip(&m.faces) {
+            line(&format!("vr.{key}"), path);
+        }
+        line("vr.mainMenuFloor", &m.floor);
         line("vr.sprintThreshold", &s.sprint_threshold.to_string());
+        line("vr.treadmillSpeedScale", &s.treadmill_speed_scale.to_string());
         line("vr.heightMode", if s.height_mode == HeightMode::RealSize { "REAL_SIZE" } else { "MATCH_MODEL" });
         line(
             "vr.heightAdjustment",
@@ -551,20 +720,16 @@ impl Store for Lines {
         );
         line("vr.heightUnits", if s.height_imperial { "IMPERIAL" } else { "METRIC" });
         line("vr.fullHeight", &s.full_height.to_string());
-        line(
-            "vr.displayMirrorMode",
-            match s.mirror {
-                Mirror::FirstPerson => "FIRST_PERSON",
-                Mirror::ThirdPerson => "THIRD_PERSON",
-                Mirror::MixedReality => "MIXED_REALITY",
-            },
-        );
+        line("vr.defaultVrBody", if s.full_body { "full_body" } else { "hands_only" });
+        line("vr.vrPlayMode", PLAY_MODES[usize::from(s.play_mode)]);
+        line("vr.displayMirrorMode", s.mirror.name());
         for (k, v) in [
             ("vr.teleport", s.teleport),
             ("vr.limitedTeleport", s.limited_teleport),
             ("vr.realisticJump", s.jump),
             ("vr.realisticSneak", s.sneak),
             ("vr.realisticClimb", s.climb),
+            ("vr.roomClimb", s.room_climb),
             ("vr.realisticSwim", s.swim),
             ("vr.realisticRow", s.row),
             ("vr.allowCrawling", s.crawl),
@@ -587,6 +752,9 @@ impl Store for Lines {
             ("vr.hotbarSlotNumbers", s.hotbar_slot_numbers),
             ("vr.selfShadow", s.self_shadow),
             ("vr.keyboardAutoLayout", s.keyboard_auto_layout),
+            ("vr.treadmillEnabled", s.treadmill_enabled),
+            ("vr.fbtEnabled", s.fbt),
+            ("vr.handTrackingEnabled", s.hand_tracking),
             ("vr.bodyHaptics", s.body_haptics),
             ("vr.compatibleLookDirection", s.compatible_look_direction),
             ("vr.autoSprint", s.auto_sprint),
@@ -626,8 +794,8 @@ fn nearest_of(all: &[f32], v: f32) -> f32 {
 const KEYBOARD_LAYOUTS_BUTTON: &str = "visor.options.controls.keyboard_layouts.button";
 const KEYBOARD_LAYOUTS_TITLE: &str = "visor.options.controls.keyboard_layouts.title";
 const KEYBOARD_LAYOUTS_NOTE: &str = "visor.options.controls.keyboard_layouts.always_enabled";
-const KEYBOARD_LAYOUTS_ROW: usize = 66;
-const LAYOUT_LABELS: [&str; super::vr_keyboard::LAYOUTS.len()] = [
+pub(crate) const KEYBOARD_LAYOUTS_ROW: usize = 66;
+pub(crate) const LAYOUT_LABELS: [&str; super::vr_keyboard::LAYOUTS.len()] = [
     "horizon.vr.keyboard_layout.english",
     "horizon.vr.keyboard_layout.russian",
     "horizon.vr.keyboard_layout.ukrainian",
@@ -639,7 +807,30 @@ const LAYOUT_LABELS: [&str; super::vr_keyboard::LAYOUTS.len()] = [
     "horizon.vr.keyboard_layout.hungarian",
 ];
 
-const ROWS: [&str; KEYBOARD_LAYOUTS_ROW + 1] = [
+/// Visor's treadmill rows; the speed row (last, so no index moves) only while it is on.
+const TREADMILL_ROW: usize = 67;
+const FBT_ROW: usize = 68;
+const HAND_TRACKING_ROW: usize = 69;
+const ROOM_CLIMB_ROW: usize = 70;
+const MOVEMENT_MODE_ROW: usize = 71;
+/// Visor's "Setup Overlays (VR)": the overlay list, then one overlay's pose editor.
+pub(crate) const OVERLAYS_ROW: usize = 72;
+const OVERLAYS_BUTTON: &str = "visor.options.main.overlay_settings";
+/// Visor's "Presets" (`VRSettingsPresets`): the built-in presets, picked then applied.
+pub(crate) const PRESETS_ROW: usize = 73;
+const PRESETS_BUTTON: &str = "visor.options.presets.button";
+const TREADMILL_SPEED_ROW: usize = 74;
+pub(crate) const SETTINGS_TEXT_SCALE_ROW: usize = 75;
+pub(crate) const GRAPHICS_API_ROW: usize = 76;
+pub(crate) const SCALING_FILTER_ROW: usize = 77;
+const ROW_COUNT: usize = 78;
+/// `SETTINGS_TEXT_SCALE`'s slider entries.
+const TEXT_SCALES: [f32; 12] = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.1];
+const GRAPHICS_APIS: [&str; 3] = ["AUTO", "OPENGL", "VULKAN"];
+const SCALING_FILTERS: [&str; 3] = ["LANCZOS", "MITCHELL", "BILINEAR"];
+const TREADMILL_SPEEDS: [f32; 10] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+const ROWS: [&str; ROW_COUNT] = [
     "vivecraft.options.FREEMOVE_MODE",
     "vivecraft.options.WORLD_ROTATION_INCREMENT",
     "vivecraft.options.WORLD_SCALE",
@@ -707,14 +898,691 @@ const ROWS: [&str; KEYBOARD_LAYOUTS_ROW + 1] = [
     "visor.options.rendering.mixed_reality.fov",
     "visor.options.gui.keyboard.auto_layout",
     KEYBOARD_LAYOUTS_BUTTON,
+    "visor.options.movement.treadmill.enabled",
+    "visor.options.vr_body.fbt",
+    "visor.options.vr_body.hand_tracking",
+    "visor.options.immersion.room_climb",
+    "visor.options.movement.mode",
+    OVERLAYS_BUTTON,
+    PRESETS_BUTTON,
+    "visor.options.movement.treadmill.speed_scale",
+    "visor.options.gui.settings_text_scale",
+    "visor.options.rendering.graphics_api",
+    "visor.options.rendering.scaling_filter",
 ];
 
 pub(crate) static PAGE: VrPage = VrPage {
     keyboard_layouts_open: AtomicBool::new(false),
+    overlays: AtomicU8::new(0),
+    presets: Mutex::new(PRESETS_CLOSED),
+    overlay_ui: Mutex::new(OVERLAY_UI),
 };
 pub(crate) struct VrPage {
     // The registered page framework has no nested navigation; swap its rows in place.
     keyboard_layouts_open: AtomicBool,
+    /// 0 closed, 1 the overlay list, 2 + i overlay i's editor.
+    overlays: AtomicU8,
+    /// The presets page (`VRSettingsPresets`).
+    presets: Mutex<PresetsUi>,
+    /// The overlay pages' create page and remove confirm.
+    overlay_ui: Mutex<OverlayUi>,
+}
+
+/// `CreateOverlayWidgetSet` (the template, `button` or `hud`, and the name typed), the remove
+/// button's confirm, and the colours being typed (background, hover, text) until they parse.
+pub(crate) struct OverlayUi {
+    creating: bool,
+    button_template: bool,
+    name: String,
+    confirm_remove: bool,
+    colors: [Option<String>; 3],
+}
+
+const OVERLAY_UI: OverlayUi =
+    OverlayUi { creating: false, button_template: true, name: String::new(), confirm_remove: false, colors: [None, None, None] };
+
+/// What a button overlay's own rows set (`OptionsScreenButtonTemplate`), or Remove.
+#[derive(Clone, Debug, PartialEq)]
+enum ExtraAct {
+    HudLayer,
+    Region(usize),
+    UpdateOptions,
+    Description,
+    Icon,
+    Text,
+    Action,
+    Key,
+    Command,
+    Overlay(String),
+    Mode,
+    Color(usize),
+    Texture,
+    HoverTexture,
+    Width,
+    Height,
+    Visible,
+    Remove,
+}
+
+/// The editor's rows under Bring to View: a button's `BUTTON_TEMPLATE`, and Remove for a
+/// custom overlay.
+fn editor_extra(o: Overlay, ui: &OverlayUi) -> Vec<(Row, Option<ExtraAct>)> {
+    let mut out = Vec::new();
+    let x = overlays::get(o);
+    // `OptionsScreenGeneral`: the HUD template's HUD layer.
+    if let Some(on) = x.hud_layer {
+        out.push((Row::Heading("visor.overlay.options.general"), None));
+        out.push((Row::Toggle { label: "visor.overlay.property.hud_layer", on }, Some(ExtraAct::HudLayer)));
+    }
+    // `OptionsScreenRegion`: the part of the GUI shown, in its 1920x1080 pixels.
+    if let Some(region) = x.region {
+        out.push((Row::Heading("visor.overlay.options.screen_region"), None));
+        let shown = overlays::region_shown(region);
+        for (axis, label) in [
+            "visor.overlay.options.screen_region.x",
+            "visor.overlay.options.screen_region.y",
+            "visor.overlay.options.screen_region.width",
+            "visor.overlay.options.screen_region.height",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let full = overlays::GUI_PX[axis % 2] as f32;
+            out.push((
+                Row::Slider { label, value: shown[axis] as f32 / full, text: Label::Value(shown[axis].to_string()) },
+                Some(ExtraAct::Region(axis)),
+            ));
+        }
+    }
+    // `OptionsScreenMisc`: OFF, TICK or FRAME.
+    if let Some(u) = x.update_options {
+        out.push((Row::Heading("visor.overlay.options.misc"), None));
+        let value = match u {
+            "TICK" => "visor.button.tick",
+            "FRAME" => "visor.button.frame",
+            _ => "options.off",
+        };
+        out.push((Row::Cycle { label: "visor.overlay.options.misc.update_options", value: Label::Key(value) }, Some(ExtraAct::UpdateOptions)));
+    }
+    // `OptionsScreenIdentity`: the name is the row under the heading; then these.
+    if let Some(p) = overlays::piece(o) {
+        out.push((Row::Heading("visor.overlay.options.identity"), None));
+        out.push((
+            Row::field("visor.overlay.options.overlays.create_overlay.type_description", p.description).max(256),
+            Some(ExtraAct::Description),
+        ));
+        out.push((Row::field("visor.overlay.options.overlays.create_overlay.type_icon_path", p.icon).max(256), Some(ExtraAct::Icon)));
+    }
+    if let Some(b) = overlays::button(o) {
+        use overlays::{ButtonAction, VisibilityAction};
+        out.push((Row::Heading("visor.overlay.options.button_template"), None));
+        out.push((Row::field("visor.overlay.options.button_template.text", b.text.clone()).max(64), Some(ExtraAct::Text)));
+        let action = match b.action {
+            ButtonAction::Key => "visor.overlay.options.button_template.action.key",
+            ButtonAction::Command => "visor.overlay.options.button_template.action.command",
+            ButtonAction::OverlayVisibility => "visor.overlay.options.button_template.action.overlay_visibility",
+            ButtonAction::VrAction => "visor.overlay.options.button_template.action.vr_action",
+        };
+        out.push((Row::Cycle { label: "visor.overlay.options.button_template.action", value: Label::Key(action) }, Some(ExtraAct::Action)));
+        match b.action {
+            ButtonAction::Key => {
+                out.push((Row::field("visor.overlay.options.button_template.key", b.key.clone()).max(32), Some(ExtraAct::Key)));
+            }
+            ButtonAction::Command => out.push((
+                Row::field("visor.overlay.options.button_template.command", b.command.clone()).max(256),
+                Some(ExtraAct::Command),
+            )),
+            ButtonAction::OverlayVisibility => {
+                for other in overlays::all().into_iter().filter(|&x| x != o) {
+                    let id = overlays::piece_id(other).unwrap_or_else(|| other.id().to_string());
+                    let name = overlays::name(other).unwrap_or_else(|| horizon_client::lang::get(other.label()));
+                    let state = match b.overlay_actions.iter().find(|(i, _)| *i == id).map(|a| a.1) {
+                        None => "visor.overlay.options.button_template.overlays.state.none",
+                        Some(VisibilityAction::Toggle) => "visor.overlay.options.button_template.overlays.state.toggle",
+                        Some(VisibilityAction::Show) => "visor.overlay.options.button_template.overlays.state.show",
+                        Some(VisibilityAction::Hide) => "visor.overlay.options.button_template.overlays.state.hide",
+                    };
+                    out.push((
+                        Row::Cycle {
+                            label: "visor.overlay.options.button_template.overlays.title",
+                            value: Label::Value(format!("{name}: {}", horizon_client::lang::get(state))),
+                        },
+                        Some(ExtraAct::Overlay(id)),
+                    ));
+                }
+            }
+            // Visor's input actions: Horizon maps controllers itself.
+            ButtonAction::VrAction => out.push((
+                Row::text(horizon_client::lang::get("visor.overlay.options.button_template.vr_action.unknown")).quiet(),
+                None,
+            )),
+        }
+        let mode = if b.texture_mode { "visor.overlay.options.button_template.texture" } else { "visor.overlay.options.button_template.fill_color" };
+        out.push((Row::Cycle { label: "visor.overlay.options.button_template.mode", value: Label::Key(mode) }, Some(ExtraAct::Mode)));
+        if b.texture_mode {
+            out.push((Row::field("visor.overlay.options.button_template.texture", b.texture.clone()).max(256), Some(ExtraAct::Texture)));
+            out.push((
+                Row::field("visor.overlay.options.button_template.hover_texture", b.hover_texture.clone()).max(256),
+                Some(ExtraAct::HoverTexture),
+            ));
+        } else {
+            let color = |k: usize, v: String| ui.colors[k].clone().unwrap_or(v);
+            // A see-through background (`transparentBackground`) is the colour with alpha 00.
+            let background = format!("{}{}", overlays::color_text(b.color), if b.transparent { "00" } else { "" });
+            out.push((Row::field("visor.overlay.options.button_template.color", color(0, background)).max(9), Some(ExtraAct::Color(0))));
+            let hover = b.hover_color.map(overlays::color_text).unwrap_or_default();
+            out.push((Row::field("visor.overlay.options.button_template.hover_color", color(1, hover)).max(9), Some(ExtraAct::Color(1))));
+            out.push((
+                Row::field("visor.overlay.options.button_template.text_color", color(2, overlays::color_text(b.text_color))).max(9),
+                Some(ExtraAct::Color(2)),
+            ));
+        }
+        for (label, v, act) in [
+            ("visor.overlay.options.button_template.width", b.width, ExtraAct::Width),
+            ("visor.overlay.options.button_template.height", b.height, ExtraAct::Height),
+        ] {
+            out.push((
+                Row::Slider { label, value: (v.clamp(10, BUTTON_SIZE) - 10) as f32 / (BUTTON_SIZE - 10) as f32, text: Label::Value(v.to_string()) },
+                Some(act),
+            ));
+        }
+        let visible = if b.world_only { "visor.overlay.options.button_template.visible.world" } else { "visor.overlay.options.button_template.visible.always" };
+        out.push((Row::Cycle { label: "visor.overlay.options.button_template.visible", value: Label::Key(visible) }, Some(ExtraAct::Visible)));
+    }
+    if matches!(o, Overlay::Piece(_)) {
+        let remove = if ui.confirm_remove { "visor.overlay.options.overlays.confirm_remove" } else { "visor.overlay.options.overlays.remove" };
+        out.push((Row::button(remove), Some(ExtraAct::Remove)));
+    }
+    out
+}
+
+/// The button's largest width and height: the overlay's 200 px.
+const BUTTON_SIZE: i32 = overlays::BUTTON_PX;
+
+/// A button row's act; Some(page) when it leaves the editor.
+fn extra_act(o: Overlay, x: ExtraAct, act: Act, ui: &mut OverlayUi) -> Option<u8> {
+    use overlays::{ButtonAction, VisibilityAction};
+    let press = matches!(act, Act::Press | Act::PressBack);
+    let back = matches!(act, Act::PressBack);
+    if x != ExtraAct::Remove {
+        ui.confirm_remove = false;
+    }
+    match (x, act) {
+        (ExtraAct::HudLayer, _) if press => overlays::change(o, |x| x.hud_layer = x.hud_layer.map(|h| !h)),
+        (ExtraAct::Region(axis), Act::Slide(t)) => overlays::change(o, |x| {
+            let full = overlays::GUI_PX[axis % 2] as f32;
+            x.region = x.region.map(|r| overlays::region_set(r, axis, (t.clamp(0.0, 1.0) * full).round() as i32));
+        }),
+        // OFF, TICK, FRAME, round (`OptionsUpdaterType.next`).
+        (ExtraAct::UpdateOptions, _) if press => overlays::change(o, |x| {
+            let order = ["OFF", "TICK", "FRAME"];
+            let i = order.iter().position(|&u| Some(u) == x.update_options).unwrap_or(0);
+            x.update_options = Some(order[if back { (i + 2) % 3 } else { (i + 1) % 3 }]);
+        }),
+        (ExtraAct::Description, Act::Edit(t)) => overlays::change_identity(o, |_, d, _| *d = t),
+        (ExtraAct::Icon, Act::Edit(t)) => overlays::change_identity(o, |_, _, i| *i = t.trim().to_string()),
+        (ExtraAct::Text, Act::Edit(t)) => overlays::change_button(o, |b| b.text = t),
+        (ExtraAct::Key, Act::Edit(t)) => overlays::change_button(o, |b| b.key = t.trim().to_string()),
+        (ExtraAct::Command, Act::Edit(t)) => overlays::change_button(o, |b| b.command = t),
+        (ExtraAct::Texture, Act::Edit(t)) => overlays::change_button(o, |b| b.texture = t.trim().to_string()),
+        (ExtraAct::HoverTexture, Act::Edit(t)) => overlays::change_button(o, |b| b.hover_texture = t.trim().to_string()),
+        (ExtraAct::Action, _) if press => overlays::change_button(o, |b| {
+            let n = ButtonAction::ALL.len();
+            let i = ButtonAction::ALL.iter().position(|&a| a == b.action).unwrap_or(0);
+            b.action = ButtonAction::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }];
+        }),
+        // None, Toggle, Show, Hide, round (`OverlaysVisibilityListWidgetSet`).
+        (ExtraAct::Overlay(id), _) if press => overlays::change_button(o, |b| {
+            let order = [None, Some(VisibilityAction::Toggle), Some(VisibilityAction::Show), Some(VisibilityAction::Hide)];
+            let now = b.overlay_actions.iter().find(|(i, _)| *i == id).map(|a| a.1);
+            let i = order.iter().position(|&s| s == now).unwrap_or(0);
+            let next = order[if back { (i + 3) % 4 } else { (i + 1) % 4 }];
+            match (next, b.overlay_actions.iter().position(|(i, _)| *i == id)) {
+                (None, Some(k)) => drop(b.overlay_actions.remove(k)),
+                (Some(a), Some(k)) => b.overlay_actions[k].1 = a,
+                (Some(a), None) => b.overlay_actions.push((id, a)),
+                (None, None) => {}
+            }
+        }),
+        (ExtraAct::Mode, _) if press => overlays::change_button(o, |b| b.texture_mode = !b.texture_mode),
+        // A colour applies once it parses; an empty hover colour is none.
+        (ExtraAct::Color(k), Act::Edit(t)) => {
+            let parsed = overlays::parse_color(&t);
+            match (k, parsed) {
+                (0, Some(c)) => overlays::change_button(o, |b| {
+                    b.color = [c[0], c[1], c[2]];
+                    b.transparent = c[3] == 0;
+                }),
+                (1, _) if t.trim().is_empty() => overlays::change_button(o, |b| b.hover_color = None),
+                (1, Some(c)) => overlays::change_button(o, |b| b.hover_color = (c[3] != 0).then_some([c[0], c[1], c[2]])),
+                (2, Some(c)) => overlays::change_button(o, |b| b.text_color = [c[0], c[1], c[2]]),
+                _ => {}
+            }
+            ui.colors[k] = Some(t);
+        }
+        (ExtraAct::Width, Act::Slide(t)) => {
+            overlays::change_button(o, |b| b.width = 10 + (t.clamp(0.0, 1.0) * (BUTTON_SIZE - 10) as f32).round() as i32)
+        }
+        (ExtraAct::Height, Act::Slide(t)) => {
+            overlays::change_button(o, |b| b.height = 10 + (t.clamp(0.0, 1.0) * (BUTTON_SIZE - 10) as f32).round() as i32)
+        }
+        (ExtraAct::Visible, _) if press => overlays::change_button(o, |b| b.world_only = !b.world_only),
+        (ExtraAct::Remove, _) if press => {
+            if !ui.confirm_remove {
+                ui.confirm_remove = true;
+                return None;
+            }
+            ui.confirm_remove = false;
+            horizon_vr::end_carry();
+            overlays::remove_piece(o);
+            return Some(1);
+        }
+        _ => {}
+    }
+    None
+}
+
+use horizon_vr::overlay_options::{self as overlays, Overlay};
+
+const OFFSET_RANGE: f32 = 1.0;
+const SCALE_RANGE: (f32, f32) = (0.1, 3.0);
+const AXES: [&str; 3] = ["X", "Y", "Z"];
+
+/// An overlay's rotation as Visor's ZYX Euler angles, in degrees: (x, y, z).
+fn overlay_euler(q: glam::Quat) -> [f32; 3] {
+    let (z, y, x) = q.to_euler(glam::EulerRot::ZYX);
+    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+}
+
+/// The overlay list (`page` 1) or one overlay's pose editor (`2 + i`); false when closed.
+fn overlay_rows(page: u8, ui: &Mutex<OverlayUi>, rows: &mut Vec<Row>) -> bool {
+    let ui = ui.lock().unwrap_or_else(|e| e.into_inner());
+    match page {
+        0 => return false,
+        1 if ui.creating => {
+            rows.push(Row::Heading("visor.overlay.options.overlays.create_overlay"));
+            let template = if ui.button_template { "visor.overlay.template.button.name" } else { "visor.overlay.template.hud.name" };
+            rows.push(Row::Cycle { label: "visor.overlay.options.overlays.create_overlay.select_template", value: Label::Key(template) });
+            rows.push(Row::field("visor.overlay.options.overlays.create_overlay.type_name", ui.name.clone()).max(64));
+            rows.push(Row::button("visor.overlay.options.overlays.create_overlay.create").active(!ui.name.trim().is_empty()));
+            rows.push(Row::button("gui.back"));
+        }
+        1 => {
+            rows.push(Row::Heading(OVERLAYS_BUTTON));
+            rows.extend(overlays::all().into_iter().map(|o| match overlays::name(o) {
+                // A HUD piece (custom `hud` overlay): its own name.
+                // An empty name shows the id, as Visor's `getName`.
+                Some(name) if name.trim().is_empty() => {
+                    Row::Cycle { label: o.label(), value: Label::Value(overlays::piece_id(o).unwrap_or_default()) }
+                }
+                Some(name) => Row::Cycle { label: o.label(), value: Label::Value(name) },
+                None => Row::button(o.label()),
+            }));
+            rows.push(Row::button("visor.overlay.options.overlays.create_overlay"));
+            rows.push(Row::button("gui.back"));
+        }
+        _ => {
+            let Some(o) = overlay_at(page) else {
+                rows.push(Row::button("gui.back"));
+                return true;
+            };
+            let x = overlays::get(o);
+            let p = x.pose;
+            rows.push(Row::Heading(o.label()));
+            rows.push(match overlays::name(o) {
+                Some(name) => Row::field("visor.overlay.options.overlays.create_overlay.type_name", name).max(64),
+                None => Row::Space(0),
+            });
+            rows.push(Row::Toggle { label: "visor.overlay.options.visibility", on: x.visible });
+            rows.push(Row::Cycle { label: "visor.overlay.options.pose.position", value: Label::Key(p.position_anchor.label()) });
+            rows.push(Row::Cycle { label: "visor.overlay.options.pose.rotation", value: Label::Key(p.rotation_anchor.label()) });
+            rows.push(Row::Toggle { label: "visor.overlay.options.pose.aimed", on: p.aimed });
+            for (i, v) in p.offset.to_array().into_iter().enumerate() {
+                rows.push(Row::Slider {
+                    label: "visor.overlay.options.pose.position",
+                    value: (v / OFFSET_RANGE + 1.0) * 0.5,
+                    text: Label::Value(format!("{} {v:.3}", AXES[i])),
+                });
+            }
+            for (i, d) in overlay_euler(p.rotation).into_iter().enumerate() {
+                rows.push(Row::Slider {
+                    label: "visor.overlay.options.pose.rotation",
+                    value: (d + 180.0) / 360.0,
+                    text: Label::Value(format!("{} {d:.0}°", AXES[i])),
+                });
+            }
+            rows.push(Row::Slider {
+                label: "visor.overlay.options.pose.scale",
+                value: (p.scale - SCALE_RANGE.0) / (SCALE_RANGE.1 - SCALE_RANGE.0),
+                text: Label::Value(format!("{:.2}", p.scale)),
+            });
+            rows.push(Row::Toggle { label: "visor.overlay.options.pose.drag", on: horizon_vr::overlay_carried() == Some(o) });
+            rows.push(Row::button("visor.overlay.options.pose.teleport"));
+            rows.extend(editor_extra(o, &ui).into_iter().map(|(r, _)| r));
+            rows.push(Row::button("visor.button.load_defaults").half());
+            rows.push(Row::button("gui.back").half());
+        }
+    }
+    true
+}
+
+/// The overlay a page `2 + i` edits.
+fn overlay_at(page: u8) -> Option<Overlay> {
+    overlays::all().get((page as usize).checked_sub(2)?).copied()
+}
+
+/// Visor's built-in presets: `defaults`, `defaults_hand_hud`.
+pub(crate) const PRESETS: [(&str, &str); 2] = [
+    ("visor.options.presets.types.defaults.name", "visor.options.presets.types.defaults.description"),
+    ("visor.options.presets.types.defaults_hand_hud.name", "visor.options.presets.types.defaults_hand_hud.description"),
+];
+
+/// The presets page's tab (`BuiltInWidgetSet`, `CustomWidgetSet`, `CreateWidgetSet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresetTab {
+    BuiltIn,
+    Custom,
+    Create,
+}
+
+/// `VRSettingsPresets`' state: open, the tab, the picked preset, a remove waiting for its
+/// confirm, and the create form.
+struct PresetsUi {
+    open: bool,
+    tab: PresetTab,
+    pick: usize,
+    confirm_remove: bool,
+    name: String,
+    description: String,
+    general: bool,
+    overlays: bool,
+}
+
+const PRESETS_CLOSED: PresetsUi = PresetsUi {
+    open: false,
+    tab: PresetTab::BuiltIn,
+    pick: 0,
+    confirm_remove: false,
+    name: String::new(),
+    description: String::new(),
+    general: false,
+    overlays: false,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PresetAct {
+    Tab(PresetTab),
+    Pick(usize),
+    Apply,
+    Remove,
+    Folder,
+    Name,
+    Description,
+    General,
+    Overlays,
+    Confirm,
+    Close,
+}
+
+/// The presets page's rows and what each does (one list, so rows and acts agree).
+fn preset_page(ui: &PresetsUi) -> Vec<(Row, Option<PresetAct>)> {
+    let mut out = vec![
+        (Row::button("visor.options.presets.built_in").half().active(ui.tab != PresetTab::BuiltIn), Some(PresetAct::Tab(PresetTab::BuiltIn))),
+        (Row::button("visor.options.presets.custom").half().active(ui.tab != PresetTab::Custom), Some(PresetAct::Tab(PresetTab::Custom))),
+    ];
+    match ui.tab {
+        PresetTab::BuiltIn => {
+            for (i, (name, _)) in PRESETS.iter().enumerate() {
+                out.push((Row::Toggle { label: name, on: ui.pick == i }, Some(PresetAct::Pick(i))));
+            }
+            let (_, description) = PRESETS[ui.pick.min(PRESETS.len() - 1)];
+            out.push((Row::text(horizon_client::lang::get(description)).quiet(), None));
+            out.push((Row::button("visor.options.presets.apply_preset").half(), Some(PresetAct::Apply)));
+            out.push((Row::button("gui.back").half(), Some(PresetAct::Close)));
+        }
+        PresetTab::Custom => {
+            let all = super::visor_presets::list();
+            for (i, p) in all.iter().enumerate() {
+                let mark = if ui.pick == i { "» " } else { "" };
+                out.push((
+                    Row::Cycle { label: "visor.options.presets.name", value: Label::Value(format!("{mark}{}", p.name)) },
+                    Some(PresetAct::Pick(i)),
+                ));
+            }
+            let picked = all.get(ui.pick);
+            if let Some(p) = picked {
+                let kinds: Vec<String> = [(p.general, "visor.options.presets.settings_type.general"), (p.overlays, "visor.options.presets.settings_type.overlays")]
+                    .into_iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, k)| horizon_client::lang::get(k))
+                    .collect();
+                let text = format!(
+                    "{}: {}\n{}: {}\n{}: {}",
+                    horizon_client::lang::get("visor.options.presets.id"),
+                    p.id,
+                    horizon_client::lang::get("visor.options.presets.description"),
+                    p.description,
+                    horizon_client::lang::get("visor.options.presets.saved_settings"),
+                    kinds.join(", ")
+                );
+                out.push((Row::text(text).quiet(), None));
+            }
+            out.push((Row::button("visor.options.presets.apply_preset").half().active(picked.is_some()), Some(PresetAct::Apply)));
+            let remove = if ui.confirm_remove { "visor.options.presets.confirm_remove" } else { "visor.options.presets.remove" };
+            out.push((Row::button(remove).half().active(picked.is_some()), Some(PresetAct::Remove)));
+            out.push((Row::button("visor.options.presets.create_preset").half(), Some(PresetAct::Tab(PresetTab::Create))));
+            out.push((Row::button("visor.options.presets.presets_folder").half(), Some(PresetAct::Folder)));
+            out.push((Row::button("gui.back"), Some(PresetAct::Close)));
+        }
+        PresetTab::Create => {
+            out.push((Row::field("visor.options.presets.name", ui.name.clone()).max(64), Some(PresetAct::Name)));
+            out.push((Row::field("visor.options.presets.description", ui.description.clone()).max(256), Some(PresetAct::Description)));
+            out.push((Row::Heading("visor.options.presets.specify_settings"), None));
+            out.push((Row::Toggle { label: "visor.options.presets.settings_type.general", on: ui.general }, Some(PresetAct::General)));
+            out.push((Row::Toggle { label: "visor.options.presets.settings_type.overlays", on: ui.overlays }, Some(PresetAct::Overlays)));
+            let ok = super::visor_presets::can_create(&ui.name, ui.general, ui.overlays);
+            out.push((Row::button("visor.options.presets.confirm_creation").half().active(ok), Some(PresetAct::Confirm)));
+            out.push((Row::button("gui.back").half(), Some(PresetAct::Tab(PresetTab::Custom))));
+        }
+    }
+    out
+}
+
+/// The presets page's rows; false when closed.
+fn preset_rows(ui: &Mutex<PresetsUi>, rows: &mut Vec<Row>) -> bool {
+    let ui = ui.lock().unwrap_or_else(|e| e.into_inner());
+    if !ui.open {
+        return false;
+    }
+    rows.extend(preset_page(&ui).into_iter().map(|(row, _)| row));
+    true
+}
+
+/// Acts on the presets page; false when it is closed.
+fn preset_act(ui: &Mutex<PresetsUi>, row: usize, act: Act) -> bool {
+    let mut ui = ui.lock().unwrap_or_else(|e| e.into_inner());
+    if !ui.open {
+        return false;
+    }
+    let Some(what) = preset_page(&ui).get(row).and_then(|(_, a)| *a) else {
+        return true;
+    };
+    let press = matches!(act, Act::Press | Act::PressBack);
+    if what != PresetAct::Remove && press {
+        ui.confirm_remove = false;
+    }
+    match (what, act) {
+        (PresetAct::Name, Act::Edit(text)) => ui.name = text,
+        (PresetAct::Description, Act::Edit(text)) => ui.description = text,
+        (_, _) if !press => {}
+        (PresetAct::Tab(tab), _) => {
+            if tab == PresetTab::Create {
+                (ui.name, ui.description, ui.general, ui.overlays) = (String::new(), String::new(), false, false);
+            }
+            ui.tab = tab;
+            ui.pick = 0;
+        }
+        (PresetAct::Pick(i), _) => ui.pick = i,
+        (PresetAct::Apply, _) => match ui.tab {
+            PresetTab::BuiltIn => apply_preset(ui.pick),
+            _ => {
+                if let Some(p) = super::visor_presets::list().get(ui.pick) {
+                    super::visor_presets::apply(&p.id);
+                }
+            }
+        },
+        // `removePressed` asks, `removeConfirmed` deletes.
+        (PresetAct::Remove, _) => {
+            if !ui.confirm_remove {
+                ui.confirm_remove = true;
+            } else if let Some(p) = super::visor_presets::list().get(ui.pick) {
+                super::visor_presets::remove(&p.id);
+                ui.confirm_remove = false;
+                ui.pick = 0;
+            }
+        }
+        (PresetAct::Folder, _) => super::visor_presets::open_folder(),
+        (PresetAct::General, _) => ui.general = !ui.general,
+        (PresetAct::Overlays, _) => ui.overlays = !ui.overlays,
+        (PresetAct::Confirm, _) => {
+            if super::visor_presets::can_create(&ui.name, ui.general, ui.overlays) {
+                match super::visor_presets::create(&ui.name, &ui.description, ui.general, ui.overlays) {
+                    Ok(id) => {
+                        ui.tab = PresetTab::Custom;
+                        ui.pick = super::visor_presets::list().iter().position(|p| p.id == id).unwrap_or(0);
+                    }
+                    Err(e) => log::warn!("Horizon VR: could not create preset: {e}"),
+                }
+            }
+        }
+        (PresetAct::Close, _) => {
+            ui.open = false;
+            ui.tab = PresetTab::BuiltIn;
+            ui.pick = 0;
+        }
+        (PresetAct::Name | PresetAct::Description, _) => {}
+    }
+    true
+}
+
+/// `VRSettingsPreset.apply`: the defaults put every setting back (Visor Mode kept, as Visor keeps
+/// its play mode) and every overlay; Hand HUD changes only the overlays (its preset file has
+/// only an `overlays` section).
+pub(crate) fn apply_preset(i: usize) {
+    if i == 0 {
+        change(|s| {
+            let visor = s.visor;
+            *s = VrSettings::default();
+            s.visor = visor;
+        });
+    }
+    horizon_vr::apply_overlay_preset(i == 1);
+}
+
+/// Acts on the overlay pages; returns the page to show next.
+fn overlay_act(page: u8, ui: &Mutex<OverlayUi>, row: usize, act: Act) -> u8 {
+    let press = matches!(act, Act::Press | Act::PressBack);
+    let mut ui = ui.lock().unwrap_or_else(|e| e.into_inner());
+    if page == 1 && ui.creating {
+        match (row, act) {
+            (1, _) if press => ui.button_template = !ui.button_template,
+            (2, Act::Edit(t)) => ui.name = t,
+            // `create`: its id from the name (`ComponentIds.generateId`), then its editor.
+            (3, _) if press && !ui.name.trim().is_empty() => {
+                let name = ui.name.trim().to_string();
+                let template = if ui.button_template { "button" } else { "hud" };
+                let id = super::visor_presets::generate_id(&name, Some(template), overlays::id_taken);
+                ui.creating = false;
+                ui.name.clear();
+                let made = overlays::add_piece(&id, &name, template);
+                return made.and_then(|o| overlays::all().iter().position(|&x| x == o)).map_or(1, |i| (i + 2).min(255) as u8);
+            }
+            (4, _) if press => ui.creating = false,
+            _ => {}
+        }
+        return 1;
+    }
+    if page == 1 {
+        let n = overlays::all().len();
+        ui.confirm_remove = false;
+        ui.colors = [None, None, None];
+        return match row {
+            r if press && (1..=n).contains(&r) => (r + 1).min(255) as u8,
+            r if press && r == n + 1 => {
+                ui.creating = true;
+                1
+            }
+            r if press && r == n + 2 => 0,
+            _ => 1,
+        };
+    }
+    let Some(o) = overlay_at(page) else {
+        return if press { 1 } else { page };
+    };
+    // Row 1 is the piece's name (or nothing): the rows below are one further down.
+    if row == 1
+        && let Act::Edit(t) = &act
+    {
+        overlays::change_identity(o, |n, _, _| *n = t.clone());
+    }
+    let Some(row) = row.checked_sub(1).filter(|&r| r > 0) else {
+        return page;
+    };
+    // A button's rows and Remove sit between Bring to View and the last two.
+    let extra = editor_extra(o, &ui);
+    let n = extra.len();
+    if (14..14 + n).contains(&row) {
+        if let Some(x) = extra[row - 14].1.clone()
+            && let Some(to) = extra_act(o, x, act, &mut ui)
+        {
+            return to;
+        }
+        return page;
+    }
+    ui.confirm_remove = false;
+    let row = if row >= 14 + n { row - n } else { row };
+    let back = matches!(act, Act::PressBack);
+    match (row, act) {
+        (1, _) if press => overlays::change(o, |x| x.visible = !x.visible),
+        (2, _) if press => overlays::change(o, |x| x.pose.position_anchor = x.pose.position_anchor.next(back)),
+        (3, _) if press => overlays::change(o, |x| x.pose.rotation_anchor = x.pose.rotation_anchor.next(back)),
+        (4, _) if press => overlays::change(o, |x| x.pose.aimed = !x.pose.aimed),
+        // Visor steps position by 0.002.
+        (5..=7, Act::Slide(t)) => overlays::change(o, |x| {
+            let v = ((t.clamp(0.0, 1.0) * 2.0 - 1.0) * OFFSET_RANGE / 0.002).round() * 0.002;
+            match row {
+                5 => x.pose.offset.x = v,
+                6 => x.pose.offset.y = v,
+                _ => x.pose.offset.z = v,
+            }
+        }),
+        (8..=10, Act::Slide(t)) => overlays::change(o, |x| {
+            let mut e = overlay_euler(x.pose.rotation);
+            e[row - 8] = (t.clamp(0.0, 1.0) * 360.0 - 180.0).round();
+            x.pose.rotation = overlays::rotation_zyx(glam::Vec3::from(e.map(f32::to_radians)));
+        }),
+        (11, Act::Slide(t)) => overlays::change(o, |x| {
+            let s = SCALE_RANGE.0 + t.clamp(0.0, 1.0) * (SCALE_RANGE.1 - SCALE_RANGE.0);
+            x.pose.scale = (s * 100.0).round() / 100.0;
+        }),
+        // Move by hand (`setHandDragging`): a second press drops it, as its trigger does.
+        (12, _) if press => match horizon_vr::overlay_carried() {
+            Some(_) => horizon_vr::stop_carry(),
+            None => horizon_vr::start_carry(o),
+        },
+        (13, _) if press => horizon_vr::overlay_to_view(o),
+        (14, _) if press => {
+            horizon_vr::end_carry();
+            overlays::reset(o);
+        }
+        // Leaving drops an unsaved move, as Visor's `onClose`.
+        (15, _) if press => {
+            horizon_vr::end_carry();
+            return 1;
+        }
+        _ => {}
+    }
+    page
 }
 
 fn onoff(v: bool) -> Label {
@@ -743,10 +1611,14 @@ impl Page for VrPage {
     }
     /// Visor's `settingsTextScale` (0.85), in Visor Mode.
     fn text_scale(&self) -> f32 {
-        if vr_settings().visor { 0.85 } else { 1.0 }
+        let s = vr_settings();
+        if s.visor { s.settings_text_scale } else { 1.0 }
     }
     fn rows(&self, rows: &mut Vec<Row>) {
         let s = vr_settings();
+        if overlay_rows(self.overlays.load(Ordering::Relaxed), &self.overlay_ui, rows) || preset_rows(&self.presets, rows) {
+            return;
+        }
         if self.keyboard_layouts_open.load(Ordering::Relaxed) {
             rows.push(Row::Heading(KEYBOARD_LAYOUTS_TITLE));
             rows.extend(
@@ -771,8 +1643,24 @@ impl Page for VrPage {
             Label::Value(format!("{}°", s.rotation_increment))
         };
         for (i, label) in ROWS.iter().copied().enumerate() {
+            if i == TREADMILL_SPEED_ROW && !s.treadmill_enabled {
+                continue;
+            }
             rows.push(match i {
-                KEYBOARD_LAYOUTS_ROW => Row::button(label),
+                KEYBOARD_LAYOUTS_ROW | OVERLAYS_ROW | PRESETS_ROW => Row::button(label),
+                SETTINGS_TEXT_SCALE_ROW => Row::Slider {
+                    label,
+                    value: nearest(&TEXT_SCALES, s.settings_text_scale) as f32 / (TEXT_SCALES.len() - 1) as f32,
+                    text: Label::Value(s.settings_text_scale.to_string()),
+                },
+                GRAPHICS_API_ROW => Row::Cycle {
+                    label,
+                    value: Label::Key(["visor.options.enums.GraphicsApi.AUTO", "visor.options.enums.GraphicsApi.OPENGL", "visor.options.enums.GraphicsApi.VULKAN"][usize::from(s.graphics_api).min(2)]),
+                },
+                SCALING_FILTER_ROW => Row::Cycle {
+                    label,
+                    value: Label::Key(["visor.options.enums.ScalingFilter.LANCZOS", "visor.options.enums.ScalingFilter.MITCHELL", "visor.options.enums.ScalingFilter.BILINEAR"][usize::from(s.scaling_filter).min(2)]),
+                },
                 0 => Row::Cycle { label, value: Label::Key(free) },
                 1 => Row::Cycle { label, value: inc.clone() },
                 2 => Row::Slider {
@@ -799,6 +1687,11 @@ impl Page for VrPage {
                         Mirror::FirstPerson => "vivecraft.options.mirror.first_person",
                         Mirror::ThirdPerson => "vivecraft.options.mirror.third_person",
                         Mirror::MixedReality => "vivecraft.options.mirror.mixed_reality",
+                        Mirror::Off => "vivecraft.options.mirror.off",
+                        Mirror::Gui => "vivecraft.options.mirror.gui",
+                        Mirror::Cropped => "vivecraft.options.mirror.cropped",
+                        Mirror::Single => "vivecraft.options.mirror.single",
+                        Mirror::Dual => "vivecraft.options.mirror.dual",
                     }),
                 },
                 27..=30 => {
@@ -811,6 +1704,14 @@ impl Page for VrPage {
                     Row::Slider { label, value: (v - lo) / (hi - lo), text: Label::Value(format!("{v:.2}")) }
                 }
                 32 => Row::Cycle { label, value: Label::Key(s.rotation_mode.label()) },
+                MOVEMENT_MODE_ROW => Row::Cycle {
+                    label,
+                    value: Label::Key(if s.movement_teleport {
+                        "visor.options.enums.MovementMode.TELEPORT"
+                    } else {
+                        "visor.options.enums.MovementMode.CONTROLLER"
+                    }),
+                },
                 33 => Row::Cycle { label, value: Label::Key(s.rotation_fly_mode.label()) },
                 34 => Row::Slider {
                     label,
@@ -850,6 +1751,11 @@ impl Page for VrPage {
                 }
                 49 => Row::Cycle { label, value: Label::Key("visor.options.vr_body.height.measure.go") },
                 59 => Row::button(label),
+                TREADMILL_SPEED_ROW => Row::Slider {
+                    label,
+                    value: nearest(&TREADMILL_SPEEDS, s.treadmill_speed_scale) as f32 / (TREADMILL_SPEEDS.len() - 1) as f32,
+                    text: Label::Value(format!("x{:.2}", s.treadmill_speed_scale)),
+                },
                 64 => Row::Slider {
                     label,
                     value: s.mr_fov / 150.0,
@@ -880,6 +1786,22 @@ impl Page for VrPage {
         }
     }
     fn act(&self, row: usize, act: Act) {
+        let page = self.overlays.load(Ordering::Relaxed);
+        if page != 0 {
+            self.overlays.store(overlay_act(page, &self.overlay_ui, row, act), Ordering::Relaxed);
+            return;
+        }
+        if row == OVERLAYS_ROW && matches!(act, Act::Press | Act::PressBack) {
+            self.overlays.store(1, Ordering::Relaxed);
+            return;
+        }
+        if preset_act(&self.presets, row, act.clone()) {
+            return;
+        }
+        if row == PRESETS_ROW && matches!(act, Act::Press | Act::PressBack) {
+            self.presets.lock().unwrap_or_else(|e| e.into_inner()).open = true;
+            return;
+        }
         if self.keyboard_layouts_open.load(Ordering::Relaxed) {
             if matches!(act, Act::Press | Act::PressBack) {
                 let count = LAYOUT_LABELS.len();
@@ -911,12 +1833,21 @@ impl Page for VrPage {
                 }
             }
             (32, Act::Press | Act::PressBack) => s.rotation_mode = s.rotation_mode.next(back),
+            (MOVEMENT_MODE_ROW, Act::Press | Act::PressBack) => s.movement_teleport = !s.movement_teleport,
             (33, Act::Press | Act::PressBack) => s.rotation_fly_mode = s.rotation_fly_mode.next(back),
             (56, Act::Slide(t)) => s.third_person_fov = (t.clamp(0.0, 1.0) * 150.0).round(),
+            (TREADMILL_SPEED_ROW, Act::Slide(t)) => {
+                s.treadmill_speed_scale = TREADMILL_SPEEDS[(t.clamp(0.0, 1.0) * 9.0).round() as usize]
+            }
             (64, Act::Slide(t)) => s.mr_fov = (t.clamp(0.0, 1.0) * 150.0).round(),
             (59, Act::Press | Act::PressBack) => super::vr_third_camera::vr_reposition_camera(),
             (54, Act::Slide(t)) => s.render_scale = SCALES[(t.clamp(0.0, 1.0) * 23.0).round() as usize],
             (55, Act::Press | Act::PressBack) => s.mirror_eye_right = !s.mirror_eye_right,
+            (SETTINGS_TEXT_SCALE_ROW, Act::Slide(t)) => {
+                s.settings_text_scale = TEXT_SCALES[(t.clamp(0.0, 1.0) * (TEXT_SCALES.len() - 1) as f32).round() as usize]
+            }
+            (GRAPHICS_API_ROW, Act::Press | Act::PressBack) => s.graphics_api = (s.graphics_api + if back { 2 } else { 1 }) % 3,
+            (SCALING_FILTER_ROW, Act::Press | Act::PressBack) => s.scaling_filter = (s.scaling_filter + if back { 2 } else { 1 }) % 3,
             (51, Act::Slide(t)) => s.hotbar_center_radius = RADII[(t.clamp(0.0, 1.0) * 8.0).round() as usize],
             (52, Act::Slide(t)) => s.hotbar_hysteresis = MARGINS[(t.clamp(0.0, 1.0) * 5.0).round() as usize],
             (34, Act::Slide(t)) => s.smooth_sensitivity = ((0.01 + t.clamp(0.0, 1.0) * 0.19) * 100.0).round() / 100.0,
@@ -952,9 +1883,7 @@ impl Page for VrPage {
             (11, Act::Press | Act::PressBack) => s.hud_head = !s.hud_head,
             (12, Act::Press | Act::PressBack) => s.radial_hold = !s.radial_hold,
             (19, Act::Press | Act::PressBack) => {
-                let all = [Mirror::FirstPerson, Mirror::ThirdPerson, Mirror::MixedReality];
-                let i = all.iter().position(|m| *m == s.mirror).unwrap_or(0);
-                s.mirror = all[(i + if back { 2 } else { 1 }) % 3];
+                s.mirror = s.mirror.step(if back { Mirror::ALL.len() - 1 } else { 1 });
             }
             (i, Act::Press | Act::PressBack) => {
                 if let Some(b) = Self::flag_mut(s, i) {
@@ -1012,6 +1941,10 @@ impl VrPage {
             62 => &mut s.mr_first_person,
             63 => &mut s.mr_alpha_mask,
             65 => &mut s.keyboard_auto_layout,
+            TREADMILL_ROW => &mut s.treadmill_enabled,
+            FBT_ROW => &mut s.fbt,
+            HAND_TRACKING_ROW => &mut s.hand_tracking,
+            ROOM_CLIMB_ROW => &mut s.room_climb,
             _ => return None,
         })
     }
@@ -1022,6 +1955,9 @@ impl VrPage {
 fn vr_keyboard_layouts_page_opens_and_returns() {
     let page = VrPage {
         keyboard_layouts_open: AtomicBool::new(false),
+        overlays: AtomicU8::new(0),
+        presets: Mutex::new(PRESETS_CLOSED),
+    overlay_ui: Mutex::new(OVERLAY_UI),
     };
     let mut rows = Vec::new();
     page.rows(&mut rows);
@@ -1048,8 +1984,105 @@ fn vr_keyboard_layouts_page_opens_and_returns() {
     assert_eq!(rows.get(entry), Some(&Row::button(KEYBOARD_LAYOUTS_BUTTON)));
 }
 
+#[cfg(test)]
+#[test]
+fn vr_overlay_editor_pages_navigate() {
+    let mut rows = Vec::new();
+    let oui = Mutex::new(OVERLAY_UI);
+    assert!(overlay_rows(1, &oui, &mut rows));
+    let n = overlays::all().len();
+    assert_eq!(rows.len(), n + 3);
+    // HUD's editor, back to the list, back to settings.
+    assert_eq!(overlay_act(1, &oui, 1, Act::Press), 2);
+    rows.clear();
+    overlay_rows(2, &oui, &mut rows);
+    // The pose rows, General's HUD layer and the region's four, then Load defaults and Back.
+    assert_eq!(rows.len(), 17 + 2 + 5);
+    assert_eq!(rows[15], Row::Heading("visor.overlay.options.general"));
+    assert_eq!(rows[17], Row::Heading("visor.overlay.options.screen_region"));
+    assert_eq!(rows[23], Row::button("gui.back").half());
+    assert_eq!(overlay_act(2, &oui, 23, Act::Press), 1);
+    // Create Overlay: its page, a name, back without creating (that writes a file).
+    assert_eq!(overlay_act(1, &oui, n + 1, Act::Press), 1);
+    rows.clear();
+    overlay_rows(1, &oui, &mut rows);
+    assert_eq!(rows[3], Row::button("visor.overlay.options.overlays.create_overlay.create").active(false));
+    overlay_act(1, &oui, 2, Act::Edit("Jump".into()));
+    rows.clear();
+    overlay_rows(1, &oui, &mut rows);
+    assert_eq!(rows[3], Row::button("visor.overlay.options.overlays.create_overlay.create").active(true));
+    assert_eq!(overlay_act(1, &oui, 4, Act::Press), 1);
+    assert!(!oui.lock().unwrap().creating);
+    assert_eq!(overlay_act(1, &oui, n + 2, Act::Press), 0);
+    // Presets: pick Hand HUD, open Create, back to Custom, back closes (no Apply or Confirm
+    // here: they write files).
+    let ui = Mutex::new(PRESETS_CLOSED);
+    rows.clear();
+    assert!(!preset_rows(&ui, &mut rows));
+    ui.lock().unwrap().open = true;
+    assert!(preset_rows(&ui, &mut rows));
+    assert_eq!(rows.len(), 2 + PRESETS.len() + 3);
+    assert!(preset_act(&ui, 3, Act::Press));
+    assert_eq!(ui.lock().unwrap().pick, 1);
+    assert!(preset_act(&ui, 1, Act::Press));
+    let create = preset_page(&ui.lock().unwrap())
+        .iter()
+        .position(|(_, a)| *a == Some(PresetAct::Tab(PresetTab::Create)))
+        .unwrap();
+    assert!(preset_act(&ui, create, Act::Press));
+    assert!(preset_act(&ui, 2, Act::Edit("ab".into())));
+    assert!(preset_act(&ui, 5, Act::Press));
+    rows.clear();
+    preset_rows(&ui, &mut rows);
+    // Two characters: Confirm stays off until a third.
+    assert_eq!(rows[7], Row::button("visor.options.presets.confirm_creation").half().active(false));
+    assert!(preset_act(&ui, 2, Act::Edit("abc".into())));
+    rows.clear();
+    preset_rows(&ui, &mut rows);
+    assert_eq!(rows[7], Row::button("visor.options.presets.confirm_creation").half());
+    assert!(preset_act(&ui, 8, Act::Press));
+    assert_eq!(ui.lock().unwrap().tab, PresetTab::Custom);
+    let close = preset_page(&ui.lock().unwrap()).iter().position(|(_, a)| *a == Some(PresetAct::Close)).unwrap();
+    assert!(preset_act(&ui, close, Act::Press));
+    assert!(!ui.lock().unwrap().open);
+    // ZYX Euler round trip.
+    let e = overlay_euler(overlays::rotation_zyx(glam::Vec3::new(0.3, 0.5, -0.2)));
+    assert!((e[0] - 0.3f32.to_degrees()).abs() < 0.01 && (e[2] + 0.2f32.to_degrees()).abs() < 0.01);
+}
+
 /// Vivecraft's English names for the rows (its `assets/vivecraft/lang/en_us.json` wording).
 static LANG: &horizon_hooks::lang::Files = &[("en_us", r#"{
+"visor.screen.pause_menu.title": "Game Menu",
+"visor.screen.vr_inactive.title": "Your VR is inactive, please put on your headset",
+"visor.screen.vr_inactive.button.exit_vr": "Exit VR mode",
+"visor.screen.pause_menu.tab.main": "Main",
+"visor.screen.pause_menu.tab.commands": "Commands",
+"visor.screen.pause_menu.tab.tools": "Tools",
+"visor.screen.pause_menu.button.inventory": "Inventory",
+"visor.screen.pause_menu.button.measure_height": "Calibrate Height",
+"visor.screen.pause_menu.button.keyboard": "Keyboard",
+"visor.screen.pause_menu.button.chat": "Chat",
+"visor.screen.pause_menu.button.pause_menu": "Pause Menu",
+"visor.screen.pause_menu.button.vr_settings": "VR Settings",
+"visor.screen.pause_menu.button.survival": "Survival",
+"visor.screen.pause_menu.button.creative": "Creative",
+"visor.screen.pause_menu.button.spectator": "Spectator",
+"visor.screen.pause_menu.button.adventure": "Adventure",
+"visor.screen.pause_menu.button.dawn": "Dawn",
+"visor.screen.pause_menu.button.noon": "Noon",
+"visor.screen.pause_menu.button.dusk": "Dusk",
+"visor.screen.pause_menu.button.night": "Night",
+"visor.screen.pause_menu.button.clear": "Clear",
+"visor.screen.pause_menu.button.rain": "Rain",
+"visor.screen.pause_menu.button.thunder": "Thunder",
+"visor.screen.pause_menu.button.hitboxes": "Hitboxes",
+"visor.screen.pause_menu.button.chunk_borders": "Chunk Borders",
+"visor.screen.pause_menu.button.reload_chunks": "Reload Chunks",
+"visor.screen.pause_menu.button.clear_chat": "Clear Chat",
+"visor.screen.pause_menu.section.game_mode": "GAME MODE",
+"visor.screen.pause_menu.section.time": "TIME",
+"visor.screen.pause_menu.section.weather": "WEATHER",
+"visor.messages.height_measure_countdown": "Stand straight… %s",
 "vivecraft.options.screen.main": "VR Settings",
 "vivecraft.options.FREEMOVE_MODE": "Free Move Type",
 "vivecraft.options.freemove.controller": "Controller",
@@ -1063,6 +2096,94 @@ static LANG: &horizon_hooks::lang::Files = &[("en_us", r#"{
 "vivecraft.options.REALISTIC_JUMP": "Roomscale Jumping",
 "vivecraft.options.REALISTIC_SNEAK": "Roomscale Sneaking",
 "vivecraft.options.REALISTIC_CLIMB": "Roomscale Climbing",
+"visor.options.immersion.room_climb": "Visor Room Climbing",
+"visor.options.movement.mode": "Movement",
+"visor.options.enums.MovementMode.CONTROLLER": "Controller",
+"visor.options.enums.MovementMode.TELEPORT": "Teleport",
+"visor.options.main.overlay_settings": "Setup Overlays (VR)",
+"visor.overlay.hud.name": "HUD",
+"visor.overlay.chat.name": "Chat",
+"visor.overlay.movement_state.name": "Movement State",
+"visor.overlay.options.visibility": "Visibility",
+"visor.overlay.options.pose.position": "Position",
+"visor.overlay.options.pose.rotation": "Rotation",
+"visor.overlay.options.pose.scale": "Scale",
+"visor.overlay.options.pose.aimed": "Rotation Aimed",
+"visor.overlay.options.pose.drag": "Move by Hand",
+"visor.options.presets.button": "Presets",
+"visor.options.presets.apply_preset": "Apply",
+"visor.options.presets.built_in": "Built-in",
+"visor.options.presets.custom": "Custom",
+"visor.options.presets.create_preset": "Create Preset",
+"visor.options.presets.presets_folder": "Presets Folder",
+"visor.options.presets.id": "Id",
+"visor.options.presets.name": "Name",
+"visor.options.presets.description": "Description",
+"visor.options.presets.specify_settings": "Settings to save",
+"visor.options.presets.saved_settings": "Saved settings",
+"visor.options.presets.confirm_creation": "Confirm",
+"visor.options.presets.remove": "Remove",
+"visor.options.presets.confirm_remove": "Confirm",
+"visor.options.presets.settings_type.general": "General",
+"visor.options.presets.settings_type.overlays": "Overlays",
+"visor.options.presets.types.defaults.name": "Defaults",
+"visor.options.presets.types.defaults.description": "The preset with default settings for everything",
+"visor.options.presets.types.defaults_hand_hud.name": "Defaults: Hand HUD",
+"visor.options.presets.types.defaults_hand_hud.description": "The defaults preset alternative with HUD elements attached to hand",
+"visor.overlay.options.pose.teleport": "Bring to View",
+"visor.overlay.template.button.name": "Button",
+"visor.overlay.options.general": "General",
+"visor.overlay.property.hud_layer": "HUD layer",
+"visor.overlay.options.screen_region": "Screen region",
+"visor.overlay.options.screen_region.x": "Region X",
+"visor.overlay.options.screen_region.y": "Region Y",
+"visor.overlay.options.screen_region.width": "Region width",
+"visor.overlay.options.screen_region.height": "Region height",
+"visor.overlay.options.misc": "Miscellaneous",
+"visor.overlay.options.misc.update_options": "Update Options",
+"visor.button.tick": "Tick",
+"visor.button.frame": "Frame",
+"visor.overlay.options.identity": "Identity",
+"visor.overlay.options.overlays.create_overlay.type_description": "Description",
+"visor.overlay.options.overlays.create_overlay.type_icon_path": "Icon",
+"visor.overlay.template.hud.name": "HUD",
+"visor.overlay.options.overlays.remove": "Remove",
+"visor.overlay.options.overlays.confirm_remove": "Confirm remove",
+"visor.overlay.options.overlays.create_overlay": "Create Overlay",
+"visor.overlay.options.overlays.create_overlay.type_name": "Name",
+"visor.overlay.options.overlays.create_overlay.select_template": "Template",
+"visor.overlay.options.overlays.create_overlay.create": "Create",
+"visor.overlay.options.button_template": "Button",
+"visor.overlay.options.button_template.width": "Width",
+"visor.overlay.options.button_template.height": "Height",
+"visor.overlay.options.button_template.key": "Key",
+"visor.overlay.options.button_template.color": "Background Color",
+"visor.overlay.options.button_template.fill_color": "Color",
+"visor.overlay.options.button_template.hover_color": "Hover",
+"visor.overlay.options.button_template.text_color": "Text color",
+"visor.overlay.options.button_template.text": "Text",
+"visor.overlay.options.button_template.texture": "Texture",
+"visor.overlay.options.button_template.hover_texture": "Hover Texture",
+"visor.overlay.options.button_template.visible": "Visible",
+"visor.overlay.options.button_template.visible.world": "In-Game",
+"visor.overlay.options.button_template.visible.always": "Always",
+"visor.overlay.options.button_template.mode": "Mode",
+"visor.overlay.options.button_template.action": "Action",
+"visor.overlay.options.button_template.action.key": "Key",
+"visor.overlay.options.button_template.action.command": "Command",
+"visor.overlay.options.button_template.action.overlay_visibility": "Overlays",
+"visor.overlay.options.button_template.action.vr_action": "VR Action",
+"visor.overlay.options.button_template.command": "Command",
+"visor.overlay.options.button_template.overlays.title": "Toggle overlays",
+"visor.overlay.options.button_template.overlays.state.none": "None",
+"visor.overlay.options.button_template.overlays.state.toggle": "Toggle",
+"visor.overlay.options.button_template.overlays.state.show": "Show",
+"visor.overlay.options.button_template.overlays.state.hide": "Hide",
+"visor.overlay.options.button_template.vr_action.unknown": "Unknown action",
+"visor.options.enums.PoseAnchor.NONE": "None",
+"visor.options.enums.PoseAnchor.HMD": "HMD",
+"visor.options.enums.PoseAnchor.MAIN_HAND": "Main Hand",
+"visor.options.enums.PoseAnchor.OFFHAND": "Offhand",
 "vivecraft.options.REALISTIC_SWIM": "Roomscale Swimming",
 "vivecraft.options.REALISTIC_ROW": "Roomscale Rowing",
 "vivecraft.options.ALLOW_CRAWLING": "Roomscale Crawling",
@@ -1082,10 +2203,15 @@ static LANG: &horizon_hooks::lang::Files = &[("en_us", r#"{
 "vivecraft.options.mirror.first_person": "First Person",
 "vivecraft.options.mirror.third_person": "Third Person (Camera)",
 "vivecraft.options.mirror.mixed_reality": "Mixed Reality",
+"vivecraft.options.mirror.off": "OFF",
+"vivecraft.options.mirror.gui": "GUI",
+"vivecraft.options.mirror.cropped": "Cropped",
+"vivecraft.options.mirror.single": "Single",
+"vivecraft.options.mirror.dual": "Dual",
 "vivecraft.options.OSC_TRACKERS": "OSC Trackers (port 9000)",
 "vivecraft.options.RENDER_DEBUG_DEVICE_AXES": "Local Device Axes",
 "vivecraft.options.RENDER_DEBUG_PLAYER_AXES": "Remote Device Axes",
-"vivecraft.options.WEAPON_COLLISION": "Weapon Collision",
+"vivecraft.options.WEAPON_COLLISION": "Weapon Collision (Swing to Mine)",
 "vivecraft.options.crosshair": "Crosshair",
 "vivecraft.options.FOV_REDUCTION": "Comfort Vignette",
 "horizon.vr.visor": "Visor Mode",
@@ -1128,6 +2254,10 @@ static LANG: &horizon_hooks::lang::Files = &[("en_us", r#"{
 "visor.messages.height_calibration_failed": "Height measurement failed: headset pose unavailable. Make sure your headset is on and tracking, then try again.",
 "visor.options.rendering.mixed_reality.fov": "FOV",
 "visor.options.gui.keyboard.auto_layout": "Auto Keyboard",
+"visor.options.movement.treadmill.enabled": "Treadmill",
+"visor.options.movement.treadmill.speed_scale": "Treadmill Speed",
+"visor.options.vr_body.fbt": "FBT",
+"visor.options.vr_body.hand_tracking": "Hand Tracking",
 "visor.options.controls.keyboard_layouts.button": "Keyboard Layouts...",
 "visor.options.controls.keyboard_layouts.title": "Keyboard layouts",
 "visor.options.controls.keyboard_layouts.always_enabled": "If all layouts are off, English (US) is used as fallback",
@@ -1159,10 +2289,99 @@ static LANG: &horizon_hooks::lang::Files = &[("en_us", r#"{
 "visor.options.enum.rotation_mode.hmd": "HMD"
 }"#)];
 
+/// Visor's own `assets/visor/lang` files, every string its screens use.
+static VISOR_LANG: &horizon_hooks::lang::Files = &[
+    ("en_us", include_str!("visor_lang/en_us.json")),
+    ("fr_fr", include_str!("visor_lang/fr_fr.json")),
+    ("hu_hu", include_str!("visor_lang/hu_hu.json")),
+    ("ru_ru", include_str!("visor_lang/ru_ru.json")),
+    ("uk_ua", include_str!("visor_lang/uk_ua.json")),
+];
+
+/// Every settings row as `VrPage` shows it with none of its sub-pages open, indexed as `ROWS`
+/// (the treadmill speed row is absent while the treadmill is off).
+pub(crate) fn visor_rows() -> Vec<Row> {
+    let page = &PAGE;
+    let overlays = page.overlays.swap(0, Ordering::Relaxed);
+    let keyboard = page.keyboard_layouts_open.swap(false, Ordering::Relaxed);
+    let presets = std::mem::replace(&mut page.presets.lock().unwrap_or_else(|e| e.into_inner()).open, false);
+    let mut rows = Vec::new();
+    page.rows(&mut rows);
+    page.overlays.store(overlays, Ordering::Relaxed);
+    page.keyboard_layouts_open.store(keyboard, Ordering::Relaxed);
+    page.presets.lock().unwrap_or_else(|e| e.into_inner()).open = presets;
+    rows
+}
+
+/// Acts on `ROWS[row]` as `VrPage` does with none of its sub-pages open.
+pub(crate) fn visor_act(row: usize, act: Act) {
+    PAGE.act(row, act);
+}
+
+/// Closes every sub-page.
+pub(crate) fn close_subs() {
+    PAGE.overlays.store(0, Ordering::Relaxed);
+    PAGE.keyboard_layouts_open.store(false, Ordering::Relaxed);
+    PAGE.presets.lock().unwrap_or_else(|e| e.into_inner()).open = false;
+}
+
+/// `VRSettingsKeyboardLayouts.saveSelectedLayouts`: layout `i` on or off.
+pub(crate) fn toggle_layout(i: usize) {
+    change(|s| s.keyboard_layouts ^= 1 << i);
+}
+
+/// `VROptionsSet.loadDefaults`: these rows back to their defaults, saved.
+pub(crate) fn reset_rows(rows: &[usize]) {
+    let d = VrSettings::default();
+    change(|s| {
+        for &i in rows {
+            if let Some(b) = VrPage::flag_mut(s, i) {
+                *b = VrPage::flag(&PAGE, &d, i);
+                continue;
+            }
+            match i {
+                0 => s.free_move = d.free_move,
+                1 => s.rotation_increment = d.rotation_increment,
+                2 => s.world_scale = d.world_scale,
+                11 => s.hud_head = d.hud_head,
+                12 => s.radial_hold = d.radial_hold,
+                16 => s.camera_fov = d.camera_fov,
+                19 => s.mirror = d.mirror,
+                27 => s.room_sneak_threshold = d.room_sneak_threshold,
+                28 => s.room_crawl_threshold = d.room_crawl_threshold,
+                29 => s.room_jump_threshold = d.room_jump_threshold,
+                30 => s.swing_speed_threshold = d.swing_speed_threshold,
+                32 => s.rotation_mode = d.rotation_mode,
+                33 => s.rotation_fly_mode = d.rotation_fly_mode,
+                34 => s.smooth_sensitivity = d.smooth_sensitivity,
+                37 => s.sprint_threshold = d.sprint_threshold,
+                44 => s.height_mode = d.height_mode,
+                45 => s.height_adjustment = d.height_adjustment,
+                46 => s.height_imperial = d.height_imperial,
+                48 => s.full_height = d.full_height,
+                51 => s.hotbar_center_radius = d.hotbar_center_radius,
+                52 => s.hotbar_hysteresis = d.hotbar_hysteresis,
+                54 => s.render_scale = d.render_scale,
+                55 => s.mirror_eye_right = d.mirror_eye_right,
+                56 => s.third_person_fov = d.third_person_fov,
+                64 => s.mr_fov = d.mr_fov,
+                KEYBOARD_LAYOUTS_ROW => s.keyboard_layouts = d.keyboard_layouts,
+                MOVEMENT_MODE_ROW => s.movement_teleport = d.movement_teleport,
+                TREADMILL_SPEED_ROW => s.treadmill_speed_scale = d.treadmill_speed_scale,
+                SETTINGS_TEXT_SCALE_ROW => s.settings_text_scale = d.settings_text_scale,
+                GRAPHICS_API_ROW => s.graphics_api = d.graphics_api,
+                SCALING_FILTER_ROW => s.scaling_filter = d.scaling_filter,
+                _ => {}
+            }
+        }
+    });
+}
+
 /// Registers the settings' file, their page and their names. Before the game starts.
 pub(crate) fn register() -> Result<(), horizon_hooks::TooLate> {
     horizon_hooks::settings::register(&STORE)?;
     horizon_hooks::pages::register(&PAGE)?;
+    horizon_hooks::lang::register(VISOR_LANG)?;
     horizon_hooks::lang::register(LANG)?;
     push(vr_settings());
     Ok(())

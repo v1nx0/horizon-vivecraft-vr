@@ -12,7 +12,7 @@ const UP_LIMIT: f64 = 1.0;
 const DOWN_LIMIT: f64 = 4.0;
 const HORIZ_LIMIT: f64 = 16.0;
 /// A vanilla server takes a move this long without "moved too quickly"; longer goes as `/tp`.
-const DIRECT_MOVE: f64 = 9.5;
+pub(super) const DIRECT_MOVE: f64 = 9.5;
 
 #[derive(Default)]
 pub(super) struct TeleportTracker {
@@ -35,6 +35,8 @@ impl TeleportTracker {
 fn teleport_key() -> bool {
     super::vr_settings::vr_settings().teleport
         && !super::vr_net::server_forbids_teleport()
+        // Visor's `getMoveMode`: a server allowing only CONTROLLER movement.
+        && !(super::vr_settings::vr_settings().visor && super::visor_net::server_settings().movement == super::visor_net::Supported::First)
         && !super::vr_radial::vr_radial_showing()
         && !horizon_vr::gui_open() && horizon_vr::pad().is_some_and(|p| p.right[1] > 0.7)
 }
@@ -42,6 +44,16 @@ fn teleport_key() -> bool {
 impl Game<'_> {
     /// `TeleportTracker.isActive` + `activeProcess`, then `updateTeleportDestinations`.
     pub(super) fn vr_teleport_tracker(&mut self, data: VrData) -> horizon_client::Result<()> {
+        // Visor Mode: `TaskTeleport` (Teleport movement mode), no Vivecraft teleport key.
+        if super::vr_settings::vr_settings().visor {
+            if let Some(vr) = vr_player().as_mut() {
+                let t = &mut vr.trackers.teleport;
+                t.destination = None;
+                t.arc.clear();
+                t.progress = 0.0;
+            }
+            return self.visor_teleport_tracker();
+        }
         let active = self.screen != Screen::Dead && self.player.is_some();
         if !active {
             if let Some(vr) = vr_player().as_mut() {
@@ -87,6 +99,10 @@ impl Game<'_> {
                 // `TeleportPayloadC2S`: the Vivecraft server moves the player, any distance.
                 self.vr_set_player_pos(dest);
                 self.vr_net_teleport(dest);
+            } else if super::visor_net::server_supports_visor() {
+                // Visor's `visor$sendTeleportMove`: `TeleportMovePayloadToServer`.
+                self.vr_set_player_pos(dest);
+                self.visor_net_teleport(dest);
             } else if distance <= DIRECT_MOVE {
                 self.vr_set_player_pos(dest);
             } else {
@@ -158,8 +174,16 @@ impl Game<'_> {
                     let mut ok = !player.shift_key_down || diff[1] <= 0.2;
                     let mayfly = self.creative || player.spectator;
                     if !mayfly && super::vr_settings::vr_settings().limited_teleport {
+                        // Visor: the server's limits (`getTeleport*Limit`, 0 none).
+                        let (down, up, horiz) = if super::vr_settings::vr_settings().visor {
+                            let s = super::visor_net::server_settings();
+                            let limit = |v: i32| if v > 0 { f64::from(v) } else { f64::INFINITY };
+                            (limit(s.teleport_down), limit(s.teleport_up), limit(s.teleport_forward))
+                        } else {
+                            (DOWN_LIMIT, UP_LIMIT, HORIZ_LIMIT)
+                        };
                         // shortcut: jump boost / speed factors (`getMuhJumpFactor`) are taken as 1.
-                        if diff[1] > DOWN_LIMIT + 0.2 || -diff[1] > UP_LIMIT + 0.2 || xz > HORIZ_LIMIT + 0.2 {
+                        if diff[1] > down + 0.2 || -diff[1] > up + 0.2 || xz > horiz + 0.2 {
                             ok = false;
                         }
                     }
@@ -236,13 +260,17 @@ impl Game<'_> {
 
     /// The arc, as small boxes in the frame's entity vertices (Vivecraft draws it as a tube).
     pub(crate) fn vr_teleport_arc_geometry(&self, camera: [f64; 3], out: &mut Vec<super::Vertex>) {
-        let (arc, ok) = match vr_player().as_ref() {
+        if let Some((arc, ok)) = super::visor_teleport::arc() {
+            self.vr_visor_teleport_geometry(camera, out, &arc, ok);
+            return;
+        }
+        let (arc, ok) = { match vr_player().as_ref() {
             Some(vr) if vr.trackers.teleport.is_aiming() => {
                 let t = &vr.trackers.teleport;
                 (t.arc.clone(), t.destination.is_some())
             }
             _ => return,
-        };
+        } };
         let uv = horizon_client::gfx::lightning::white_uv(&self.gui.atlas.font.white());
         // Vivecraft's arc: blue when it can land, red when not.
         let [r, g, b] = if ok { [80u8, 160, 255] } else { [255u8, 60, 60] };
@@ -250,6 +278,159 @@ impl Game<'_> {
         for p in &arc {
             let c = [0, 1, 2].map(|i| (p[i] - camera[i]) as f32);
             cube(out, c, 0.03, color, uv);
+        }
+    }
+}
+
+/// `HandEffectTeleport.lastArcDisplayOffset`.
+static VISOR_ARC_SCROLL: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+/// The clock `getAnimationTick` counts from (`VisorState.TICK_COUNT / 20`).
+static VISOR_ARC_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// `vr_teleport_point.fsh`: the alpha `r` (0..0.6) from the pad's middle, for the two waves.
+fn visor_pad_alpha(r: f64, waves: [f64; 2]) -> f64 {
+    let smooth = |a: f64, b: f64| {
+        let t = ((r - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let band = waves.map(|w| smooth(w - 0.02, w) - smooth(w, w + 0.02));
+    band[0].max(band[1]) * (1.0 - smooth(0.3, 0.6))
+}
+
+#[cfg(test)]
+#[test]
+fn vr_visor_pad_waves_peak_and_fade() {
+    assert!((visor_pad_alpha(0.1, [0.1, 0.4]) - 1.0).abs() < 1e-9);
+    assert!((visor_pad_alpha(0.11, [0.1, 0.4]) - 0.5).abs() < 1e-9);
+    assert!((visor_pad_alpha(0.45, [0.1, 0.45]) - 0.5).abs() < 1e-9);
+    assert_eq!(visor_pad_alpha(0.25, [0.1, 0.4]), 0.0);
+}
+
+/// `TaskTeleport.getArcPosInterpolated`: `progress` 0..1 along the arc's points.
+fn visor_arc_at(arc: &[[f64; 3]], progress: f64) -> glam::DVec3 {
+    let n = arc.len();
+    if n == 1 || progress <= 0.0 {
+        return glam::DVec3::from_array(arc[0]);
+    }
+    if progress >= 1.0 {
+        return glam::DVec3::from_array(arc[n - 1]);
+    }
+    let step = progress * (n - 1) as f64;
+    let i = step.floor() as usize;
+    let f = step - i as f64;
+    glam::DVec3::from_array(arc[i]).lerp(glam::DVec3::from_array(arc[(i + 1).min(n - 1)]), f)
+}
+
+/// `HandEffectTeleport.renderBox`: a box from `start` to `end`, `x` across and `y` up its axis.
+fn visor_arc_box(out: &mut Vec<super::Vertex>, start: glam::DVec3, end: glam::DVec3, x: [f64; 2], y: [f64; 2], color: u32, uv: [f32; 2]) {
+    let axis = (start - end).normalize_or_zero();
+    let side = axis.cross(glam::DVec3::Y);
+    if side.length_squared() < 1e-12 {
+        return;
+    }
+    let lift = side.cross(axis);
+    let corners: [glam::DVec3; 8] = std::array::from_fn(|i| {
+        let base = if i & 4 == 0 { start } else { end };
+        base + side * x[usize::from(i & 2 != 0)] + lift * y[usize::from(i & 1 != 0)]
+    });
+    for face in [[2, 0, 1, 3], [4, 6, 7, 5], [6, 2, 3, 7], [0, 4, 5, 1], [1, 5, 7, 3], [4, 0, 2, 6]] {
+        for c in face {
+            out.push(super::Vertex {
+                pos: corners[c].as_vec3().to_array(),
+                uv,
+                layer: horizon_client::gfx::TRANSLUCENT_PARTICLE_OVERLAY,
+                color,
+                light: 240 | 240 << 8,
+                normal: [0; 4],
+                glint_uv: [0.0; 2],
+            });
+        }
+    }
+}
+
+impl Game<'_> {
+    /// `HandEffectTeleport.renderTeleportArc`: cyan dashes sliding along the arc (dim and half
+    /// clear when it cannot land), lit by the light where it lands, and the landing pad's two
+    /// square waves (`vr_teleport_point.fsh`).
+    fn vr_visor_teleport_geometry(&self, camera: [f64; 3], out: &mut Vec<super::Vertex>, arc: &[[f64; 3]], ok: bool) {
+        const BEAM_WIDTH: f64 = 0.1;
+        const BEAM_ANIMATION_SPEED: f64 = 2.4;
+        if arc.len() <= 1 {
+            return;
+        }
+        let timer = VISOR_ARC_CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+        let mayfly = self.player.as_ref().is_some_and(|p| p.may_fly);
+        let (factor, alpha) = if !ok {
+            (0.3, 128u8)
+        } else if super::vr_settings::vr_settings().limited_teleport && !mayfly {
+            (0.8, 255)
+        } else {
+            (0.9, 255)
+        };
+        let scroll = {
+            let mut last = VISOR_ARC_SCROLL.lock().unwrap_or_else(|e| e.into_inner());
+            if ok {
+                *last = timer * BEAM_ANIMATION_SPEED * 0.6;
+            }
+            *last
+        };
+        // `getMaxLocalRawBrightness` where it lands, or at the head.
+        let probe = if ok {
+            arc[arc.len() - 1]
+        } else {
+            horizon_vr::poses()
+                .zip(horizon_vr::render_room())
+                .map_or(arc[0], |(poses, room)| super::vr_player::VrData { poses, room }.hmd_pos())
+        };
+        let p = probe.map(|v| v.floor() as i32);
+        let light = self.world.light(p[0], p[1], p[2]);
+        let raw = i32::from(light & 15).max(i32::from(light >> 4) - self.sky_darken());
+        let percent = (raw.max(0) as f32 / 15.0).min(1.0);
+        let channel = ((255.0 * factor) as u32 as f32 * percent).floor() as u8;
+        let color = u32::from_le_bytes([0, channel, channel, alpha]);
+        let uv = horizon_client::gfx::lightning::white_uv(&self.gui.atlas.font.white());
+        let cam = glam::DVec3::from_array(camera);
+        let half = BEAM_WIDTH * 0.15;
+        let segments = arc.len() - 1;
+        let step = 1.0 / segments as f64;
+        for i in 0..segments {
+            let progress = (i as f64 / segments as f64 + scroll * step).rem_euclid(1.0);
+            let tail = visor_arc_at(arc, progress - step * 0.4) - cam;
+            let head = visor_arc_at(arc, progress) - cam;
+            let rise = progress * 2.0;
+            visor_arc_box(out, tail, head, [-half, half], [(rise - 1.0) * half, (rise + 1.0) * half * 0.3], color, uv);
+        }
+        if !ok {
+            return;
+        }
+        // The pad: 0.8 m across, two square bands moving out and fading near the edge.
+        let centre = glam::DVec3::from_array(arc[arc.len() - 1]) - cam + glam::DVec3::new(0.0, 0.01, 0.0);
+        let to_m = 0.4 / 0.6;
+        let waves = [0.0, 0.3].map(|k| (timer * 0.15 + k).rem_euclid(0.6));
+        // The shader's alpha over the pad in strips a tenth of a band wide, where it is not zero.
+        const STRIP: f64 = 0.002;
+        for k in 0..300 {
+            let r = f64::from(k) * STRIP;
+            let a = (visor_pad_alpha(r + STRIP / 2.0, waves) * 255.0) as u8;
+            if a == 0 {
+                continue;
+            }
+            let ring = u32::from_le_bytes([0, channel, channel, a]);
+            let (r0, r1) = (r * to_m, (r + STRIP) * to_m);
+            // Four strips around the square, each from the inner to the outer edge.
+            for (a, b) in [(glam::DVec3::X, glam::DVec3::Z), (glam::DVec3::Z, -glam::DVec3::X), (-glam::DVec3::X, -glam::DVec3::Z), (-glam::DVec3::Z, glam::DVec3::X)] {
+                for c in [a * r0 - b * r0, a * r1 - b * r1, a * r1 + b * r1, a * r0 + b * r0] {
+                    out.push(super::Vertex {
+                        pos: (centre + c).as_vec3().to_array(),
+                        uv,
+                        layer: horizon_client::gfx::TRANSLUCENT_PARTICLE_OVERLAY,
+                        color: ring,
+                        light: 240 | 240 << 8,
+                        normal: [0; 4],
+                        glint_uv: [0.0; 2],
+                    });
+                }
+            }
         }
     }
 }

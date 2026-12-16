@@ -25,8 +25,8 @@ struct Tracker {
     applied: f32,
     started: bool,
     measure_left: i32,
-    /// Head heights of the last second (20 ticks), newest last, for averages.
-    history: Vec<(f32, f32)>,
+    /// `getPivotHistory` of the last second (20 ticks), newest last, for averages.
+    history: Vec<glam::Vec3>,
     /// `hintShown`: the auto-measure hint was said this session.
     hint_shown: bool,
 }
@@ -88,9 +88,25 @@ pub(crate) fn model_scale() -> f32 {
     ratio * s.world_scale * height_factor()
 }
 
+/// `smooth` snaps on the main menu: the next tick in a new world takes the height at once.
+pub(crate) fn snap() {
+    lock().started = false;
+}
+
 /// The standing-height row's measure: 3 seconds, then the head's average height is stored.
 pub(crate) fn start_measure() {
     lock().measure_left = MEASURE_TICKS;
+}
+
+/// `getMeasureSecondsLeft` while `isMeasuring`.
+pub(crate) fn measure_seconds_left() -> Option<i32> {
+    let left = lock().measure_left;
+    (left >= 0).then_some(left / 20 + 1)
+}
+
+/// The head's pivot in the room: 10 cm below and behind the eyes.
+pub(crate) fn head_pivot(hmd: &horizon_vr::Pose) -> glam::Vec3 {
+    hmd.rotation() * glam::Vec3::new(0.0, -0.1, 0.1) + hmd.translation()
 }
 
 /// `PlayerHeightTracker.tick`. `safe`: a screen is open (an estimate may lower the height).
@@ -103,13 +119,13 @@ pub(crate) fn tick(poses: &horizon_vr::Poses, safe: bool) -> Vec<(&'static str, 
     }
     let hmd = poses.hmd;
     let mut t = lock();
-    t.history.push((hmd.position[1], hmd.position[1]));
+    t.history.push(head_pivot(&hmd));
     if t.history.len() > 20 {
         t.history.remove(0);
     }
     let avg = |t: &Tracker, n: usize| {
         let n = n.min(t.history.len()).max(1);
-        t.history.iter().rev().take(n).map(|h| h.0).sum::<f32>() / n as f32
+        t.history.iter().rev().take(n).map(|h| h.y).sum::<f32>() / n as f32
     };
     let mut store = None;
     if t.measure_left >= 0 {
@@ -128,9 +144,9 @@ pub(crate) fn tick(poses: &horizon_vr::Poses, safe: bool) -> Vec<(&'static str, 
     }
     if s.height_auto {
         // HeightEstimator.sample: still (0.2 m/s over half a second) and looking level.
-        let half: Vec<f32> = t.history.iter().rev().take(10).map(|h| h.0).collect();
+        let half: Vec<glam::Vec3> = t.history.iter().rev().take(10).copied().collect();
         let speed = if half.len() > 1 {
-            half.windows(2).map(|w| (w[0] - w[1]).abs()).sum::<f32>() / ((half.len() - 1) as f32 * 0.05)
+            half.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>() / ((half.len() - 1) as f32 * 0.05)
         } else {
             0.0
         };
@@ -207,6 +223,12 @@ pub(crate) fn entries(imperial: bool) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vr_visor_height_is_the_pivots() {
+        let hmd = horizon_vr::Pose { position: [0.0, 1.62, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] };
+        assert!((super::head_pivot(&hmd).y - super::DEFAULT_FULL_HEIGHT).abs() < 1e-6);
+    }
+
     #[test]
     fn imperial_format() {
         assert_eq!(super::format(1.59, false), "180 cm");
