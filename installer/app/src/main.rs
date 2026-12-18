@@ -812,6 +812,7 @@ fn install_from(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBu
             return Err("The downloaded version file did not match.".into());
         }
     }
+    fetch_missing_libraries(&manifest, &mc, say)?;
 
     say("Preparing the game files from your Minecraft (about a minute)...");
     let prepare = dest.join("horizon-prepare.exe");
@@ -835,6 +836,50 @@ fn install_from(dest: &str, mc: &str, server: &str, say: Say, src: Option<PathBu
 }
 
 /// A folder to run in: `dest` once it exists, else its nearest existing parent.
+/// The Windows libraries the pinned 26.3 version file lists: (path under libraries\, url, sha1).
+/// ARM builds only on ARM, as the preparer keeps just this machine's natives.
+fn windows_libraries(manifest: &Value) -> Vec<(String, String, String)> {
+    let arm = cfg!(target_arch = "aarch64");
+    let libs = manifest["libraries"].as_array().map(Vec::as_slice).unwrap_or_default();
+    libs.iter()
+        .filter(|l| {
+            l["rules"].as_array().is_none_or(|rules| {
+                rules.iter().any(|r| r["action"] == "allow" && r["os"]["name"].as_str().is_none_or(|n| n == "windows"))
+            })
+        })
+        .filter_map(|l| {
+            let a = &l["downloads"]["artifact"];
+            let (p, u, s) = (a["path"].as_str()?, a["url"].as_str()?, a["sha1"].as_str()?);
+            (arm || !p.contains("arm64")).then(|| (p.to_owned(), u.to_owned(), s.to_owned()))
+        })
+        .collect()
+}
+
+/// Mojang republishes 26.3 with other libraries, and the Minecraft Launcher then drops the ones
+/// the pinned version file needs. Download those from Mojang, checked against its SHA-1.
+fn fetch_missing_libraries(manifest: &Path, mc: &Path, say: Say) -> R<()> {
+    let m = json_file(manifest).ok_or("The Minecraft 26.3 version file can't be read.")?;
+    for (path, url, sha) in windows_libraries(&m) {
+        if path.contains("..") || !url.starts_with("https://libraries.minecraft.net/") {
+            continue;
+        }
+        let to = mc.join("libraries").join(&path);
+        if to.is_file() {
+            continue;
+        }
+        say(&format!("Downloading a missing Minecraft library: {}", path.rsplit('/').next().unwrap_or(&path)));
+        fs::create_dir_all(to.parent().expect("has a parent")).map_err(|e| e.to_string())?;
+        let part = to.with_extension("jar.part");
+        download(&url, &part)?;
+        if !file_hash::<sha1::Sha1>(&part).is_some_and(|h| h.eq_ignore_ascii_case(&sha)) {
+            let _ = fs::remove_file(&part);
+            return Err(format!("The downloaded {path} did not match."));
+        }
+        fs::rename(&part, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    Ok(())
+}
+
 fn existing(dest: &Path) -> PathBuf {
     dest.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new(".")).to_path_buf()
 }
@@ -1205,6 +1250,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_windows_libraries_are_listed() {
+        let lib = |path: &str, os: Option<&str>| {
+            let rules = os.map(|o| serde_json::json!([{"action": "allow", "os": {"name": o}}]));
+            serde_json::json!({"downloads": {"artifact": {"path": path, "url": format!("https://libraries.minecraft.net/{path}"), "sha1": "ab"}}, "rules": rules})
+        };
+        let m = serde_json::json!({"libraries": [
+            lib("a/a.jar", None), lib("b/b-natives-windows.jar", Some("windows")),
+            lib("b/b-natives-windows-arm64.jar", Some("windows")), lib("c/c-natives-linux.jar", Some("linux")),
+        ]});
+        let got: Vec<String> = windows_libraries(&m).into_iter().map(|l| l.0).collect();
+        assert_eq!(got, ["a/a.jar", "b/b-natives-windows.jar"]);
+    }
 
     #[test]
     fn versions_compare() {
